@@ -31,6 +31,11 @@ class BrandSopTests(unittest.TestCase):
     def test_requires_login(self):
         self.assertEqual(self.client.get(self.base).status_code, 401)
 
+    def test_create_brand_uses_unique_slug_when_name_repeats(self):
+        created = db.create_business("Acme")
+
+        self.assertEqual(created["slug"], "acme-2")
+
     def test_operator_can_read_but_not_manage_brand_sops(self):
         self._login()
         created = self.client.post(

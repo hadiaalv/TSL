@@ -1413,14 +1413,27 @@ def create_business(
 ) -> dict[str, Any]:
     bid = _uid()
     now = _now()
-    slug = slug or name.lower().replace(" ", "-").replace("/", "-")[:40]
+    base_slug = slug or name.lower().replace(" ", "-").replace("/", "-")[:40] or "brand"
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        candidate_slug = base_slug
+        suffix = 2
+        while conn.execute(
+            "SELECT 1 FROM businesses WHERE slug = ?", (candidate_slug,)
+        ).fetchone():
+            ending = f"-{suffix}"
+            candidate_slug = (
+                f"{base_slug[:40 - len(ending)]}{ending}"
+                if not slug
+                else f"{base_slug}{ending}"
+            )
+            suffix += 1
         conn.execute(
             """
             INSERT INTO businesses (id, name, slug, description, context_md, status, logo_url, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (bid, name, slug, description, context_md, status, logo_url, now, now),
+            (bid, name, candidate_slug, description, context_md, status, logo_url, now, now),
         )
     return get_business(bid)  # type: ignore
 
