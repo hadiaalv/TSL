@@ -883,43 +883,56 @@
     const iso = (d) => d.toISOString().slice(0, 10);
     root.innerHTML = `
       <div class="ws-head"><div><span class="eyebrow">${state.isSA ? "All departments" : "Your work"}</span><h2>Reports</h2></div></div>
-      <form id="report-form" class="ws-filters">
+      <form id="report-form" class="ws-filters report-filter-panel">
         <label>From <input type="date" name="start" value="${iso(start)}" required /></label>
         <label>To <input type="date" name="end" value="${iso(end)}" required /></label>
         <select name="event_id" aria-label="Event"><option value="">All events</option>${events.map((event) => `<option value="${esc(event.id)}">${esc(event.title)} · ${esc(fmtDate(event.starts_at))} · ${esc((event.business_names || []).join(", "))}</option>`).join("")}</select>
         <select name="department_id" aria-label="Department"><option value="">All departments</option>${state.departments.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}</select>
         ${state.isSA ? `<select name="user_id" aria-label="Employee"><option value="">All employees</option>${state.members.map((m) => `<option value="${esc(m.id)}">${esc(m.display_name)}</option>`).join("")}</select>` : ""}
-        <select name="status" aria-label="Status"><option value="">Any status</option>${Object.entries(STATUS_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+        <select name="task_state" aria-label="Task status">
+          <option value="">All tasks (completed + pending)</option>
+          <option value="pending">Pending</option>
+          <option value="completed">Completed</option>
+          <optgroup label="Specific status">${Object.entries(STATUS_LABEL).map(([k, v]) => `<option value="status:${esc(k)}">${esc(v)}</option>`).join("")}</optgroup>
+        </select>
         <select name="priority" aria-label="Priority"><option value="">Any priority</option><option value="P0">Critical</option><option value="P1">High</option><option value="P2">Medium</option><option value="P3">Low</option></select>
-        <select name="completion" aria-label="Completed vs pending"><option value="">Completed + pending</option><option value="completed">Completed</option><option value="pending">Pending</option></select>
-        <button type="submit" class="primary-action">Run report</button>
+        <button type="submit" class="primary-action report-run">Run report</button>
       </form>
       ${eventLoadError ? `<p class="form-error">Event filter unavailable: ${esc(eventLoadError)}</p>` : ""}
       <div id="report-out" class="report-out"><p class="muted">Loading…</p></div>`;
     const run = async () => {
       const fd = new FormData($("#report-form"));
       const p = new URLSearchParams();
-      for (const [k, v] of fd.entries()) if (v && k !== "start" && k !== "end") p.set(k, v);
+      for (const [k, v] of fd.entries()) {
+        if (!v || k === "start" || k === "end" || k === "task_state") continue;
+        p.set(k, v);
+      }
+      const taskState = String(fd.get("task_state") || "");
+      if (taskState === "pending" || taskState === "completed") {
+        p.set("completion", taskState);
+      } else if (taskState.startsWith("status:")) {
+        p.set("status", taskState.slice("status:".length));
+      }
       p.set("start", new Date(`${fd.get("start")}T00:00:00`).toISOString());
       p.set("end", new Date(new Date(`${fd.get("end")}T00:00:00`).getTime() + 86400000).toISOString());
       const out = $("#report-out");
       try {
         const r = await api(`/api/reports/overview?${p}`);
         const t = r.totals;
-        const cards = [["Tasks", t.tasks], ["Completed", t.completed], ["Pending", t.pending], ["Overdue", t.overdue], ["Unassigned", t.unassigned], ["Completion", `${t.completion_rate}%`], ["Time logged", formatDuration(t.seconds)]]
+        const cards = [["Tasks in period", t.tasks], ["Completed", t.completed], ["Pending", t.pending], ["Overdue", t.overdue], ["Unassigned", t.unassigned], ["Completion rate", `${t.completion_rate}%`], ["Time logged", formatDuration(t.seconds)]]
           .map(([l, v]) => `<div class="summary-item"><strong>${esc(v)}</strong><span>${l}</span></div>`).join("");
         const taskRows = (rows) => rows.map((x) => `<li><a href="#" data-open-task="${esc(x.id)}">${esc(x.title)}</a> ${deptChip(x.department_id, x.department_name)} <span class="muted">${esc(fmtDate(x.deadline))}</span></li>`).join("") || `<li class="muted">None</li>`;
         out.innerHTML = `
-          <div class="work-summary">${cards}</div>
-          <h3>By department</h3>
+          <section class="report-section report-summary-section"><div class="report-section-heading"><div><h3>Period overview</h3><p>Tasks due and time recorded in the selected window</p></div></div><div class="report-kpis">${cards}</div></section>
+          <section class="report-section"><div class="report-section-heading"><div><h3>By department</h3><p>Task progress and time by operating team</p></div></div>
           <div class="table-wrap"><table class="ws-table"><thead><tr><th>Department</th><th>Tasks</th><th>Done</th><th>Pending</th><th>Overdue</th><th>Unassigned</th><th>Rate</th><th>Time</th></tr></thead><tbody>
             ${r.by_department.map((d) => `<tr><td>${deptChip(d.department_id, d.department_name)}</td><td>${d.total}</td><td>${d.completed}</td><td>${d.pending}</td><td>${d.overdue}</td><td>${d.unassigned}</td><td>${d.completion_rate}%</td><td>${esc(formatDuration(d.seconds))}</td></tr>`).join("") || `<tr><td colspan="8" class="muted">No data</td></tr>`}
-          </tbody></table></div>
-          <h3>By employee</h3>
-          <div class="table-wrap"><table class="ws-table"><thead><tr><th>Employee</th><th>Time</th><th>Open</th><th>Completed</th><th>Workload by department</th></tr></thead><tbody>
-            ${r.by_employee.map((e) => `<tr><td>${esc(e.user_name)}</td><td>${esc(formatDuration(e.seconds))}</td><td>${e.open_tasks}</td><td>${e.completed_tasks}</td><td>${Object.entries(e.workload || {}).map(([k, v]) => `${esc(k)}: ${v}`).join(", ") || "—"}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">No data</td></tr>`}
-          </tbody></table></div>
-          <div class="report-lists"><div><h3>Overdue</h3><ul>${taskRows(r.overdue)}</ul></div><div><h3>Unassigned</h3><ul>${taskRows(r.unassigned)}</ul></div></div>`;
+          </tbody></table></div></section>
+          <section class="report-section"><div class="report-section-heading"><div><h3>By employee</h3><p>Assigned workload and recorded effort within the selected period</p></div></div>
+          <div class="table-wrap"><table class="ws-table employee-report-table"><thead><tr><th>Employee</th><th>Assigned</th><th>Pending</th><th>Completed</th><th>With time logged</th><th>No time logged</th><th>Time logged</th><th>Workload by department</th></tr></thead><tbody>
+            ${r.by_employee.map((e) => `<tr><td><strong>${esc(e.user_name)}</strong></td><td>${e.assigned_tasks}</td><td>${e.open_tasks}</td><td>${e.completed_tasks}</td><td>${e.tasks_with_time}</td><td>${e.tasks_without_time}</td><td><strong>${esc(formatDuration(e.seconds))}</strong></td><td>${Object.entries(e.workload || {}).map(([k, v]) => `${esc(k)}: ${v}`).join(", ") || "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="muted">No assigned tasks or time entries in this period</td></tr>`}
+          </tbody></table></div></section>
+          <div class="report-lists"><section class="report-section"><div class="report-section-heading"><div><h3>Overdue</h3><p>Open tasks past deadline</p></div></div><ul>${taskRows(r.overdue)}</ul></section><section class="report-section"><div class="report-section-heading"><div><h3>Unassigned</h3><p>Open tasks without an owner</p></div></div><ul>${taskRows(r.unassigned)}</ul></section></div>`;
         out.querySelectorAll("[data-open-task]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); openTask(a.dataset.openTask); }));
       } catch (error) {
         out.innerHTML = `<p class="form-error">${esc(error.message)}</p>`;

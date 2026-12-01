@@ -4623,18 +4623,44 @@ def reports_overview(
                 b["unassigned"] += 1
     by_emp: dict[str, dict[str, Any]] = {}
     workload: dict[str, dict[str, int]] = {}
+    seconds_by_user_task: dict[str, dict[str, int]] = {}
     for e in entries:
         dept_bucket(e.get("department_id"), e.get("department_name") or "")["seconds"] += e["seconds"]
         emp = by_emp.setdefault(
-            e["user_id"], {"user_id": e["user_id"], "user_name": e["user_name"], "seconds": 0, "open_tasks": 0, "completed_tasks": 0}
+            e["user_id"], {
+                "user_id": e["user_id"],
+                "user_name": e["user_name"],
+                "seconds": 0,
+                "assigned_tasks": 0,
+                "open_tasks": 0,
+                "completed_tasks": 0,
+                "tasks_with_time": 0,
+                "tasks_without_time": 0,
+            }
         )
         emp["seconds"] += e["seconds"]
+        task_seconds = seconds_by_user_task.setdefault(e["user_id"], {})
+        task_seconds[e["task_id"]] = task_seconds.get(e["task_id"], 0) + e["seconds"]
     for t in tasks:
         for a in t.get("assignees", []):
             emp = by_emp.setdefault(
-                a["id"], {"user_id": a["id"], "user_name": a.get("display_name") or a.get("username"), "seconds": 0, "open_tasks": 0, "completed_tasks": 0}
+                a["id"], {
+                    "user_id": a["id"],
+                    "user_name": a.get("display_name") or a.get("username"),
+                    "seconds": 0,
+                    "assigned_tasks": 0,
+                    "open_tasks": 0,
+                    "completed_tasks": 0,
+                    "tasks_with_time": 0,
+                    "tasks_without_time": 0,
+                }
             )
+            emp["assigned_tasks"] += 1
             emp["completed_tasks" if t["status"] in CLOSED_STATUSES else "open_tasks"] += 1
+            if seconds_by_user_task.get(a["id"], {}).get(t["id"], 0) > 0:
+                emp["tasks_with_time"] += 1
+            else:
+                emp["tasks_without_time"] += 1
             if t["status"] not in CLOSED_STATUSES:
                 key = t.get("department_name") or "Uncategorized"
                 workload.setdefault(a["id"], {})

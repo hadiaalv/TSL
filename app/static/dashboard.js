@@ -251,9 +251,12 @@
       actions.push(["My tasks", "", "#tasks/mine"]);
       actions.push(["Time logs", "", "#timelog"]);
     }
-    return `<div class="dash-actions">${actions.map(([label, trigger, href]) => href
-      ? `<a class="ghost dash-action" href="${href}">${text(label)}</a>`
-      : `<button type="button" class="ghost dash-action" data-trigger="${trigger}">${text(label)}</button>`).join("")}</div>`;
+    return `<div class="dash-actions">${actions.slice(0, 3).map(([label, trigger, href], index) => {
+      const style = index === 0 ? "primary-action" : "ghost";
+      return href
+        ? `<a class="${style} dash-action" href="${href}">${text(label)}</a>`
+        : `<button type="button" class="${style} dash-action" data-trigger="${trigger}">${text(label)}</button>`;
+    }).join("")}</div>`;
   }
 
   function greeting(name) {
@@ -266,7 +269,7 @@
     const name = me?.display_name || me?.username || "";
     const date = new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
     return `<div class="dash-head"><div><span class="eyebrow">${text(ROLE_TITLES[role] || "Overview")}</span><h2>${text(greeting(name))}</h2><p>${text(date)}</p></div>${quickActions(role)}</div>
-      <div class="kpi-grid" id="dash-kpis">${Array.from({ length: role === "operator" ? 5 : 8 }, () => '<div class="kpi kpi-loading"><span></span><span></span></div>').join("")}</div>`;
+      <div class="kpi-grid" id="dash-kpis">${Array.from({ length: 4 }, () => '<div class="kpi kpi-loading"><span></span><span></span></div>').join("")}</div>`;
   }
 
   async function renderSuper() {
@@ -279,13 +282,12 @@
         ${panel("workload", "Brand workload", { wide: true, action: '<a class="text-link" href="#brands">All brands</a>' })}
         ${panel("approvals", "Pending approvals")}
         ${panel("integrations", "Integration health")}
-        ${panel("activity", "Recent activity")}
+        ${panel("activity", "Recent activity", { wide: true })}
       </div>`,
     );
-    const [brief, overview, departments, today] = await Promise.allSettled([
+    const [brief, overview, today] = await Promise.allSettled([
       api("/api/brief"),
       api("/api/admin/overview"),
-      api("/api/departments"),
       api("/api/attendance/today"),
     ]);
     const s = brief.status === "fulfilled" ? brief.value.summary : {};
@@ -293,13 +295,9 @@
     const att = today.status === "fulfilled" ? today.value : null;
     document.getElementById("dash-kpis").innerHTML = [
       kpi({ label: "Employees", value: stats.users_active ?? "—", sub: `${num(stats.users_total)} total`, icon: "users", href: "/admin" }),
-      kpi({ label: "Brand boards", value: stats.businesses ?? "—", icon: "grid", href: "#brands" }),
-      kpi({ label: "Departments", value: departments.status === "fulfilled" ? departments.value.length : "—", icon: "building", href: "#deptmgmt" }),
       kpi({ label: "Open tasks", value: num(s.open_tasks), sub: `${num(s.due_today)} due today`, icon: "list", href: "#tasks/all" }),
       kpi({ label: "Completed", value: num(s.completed_tasks), icon: "check" }),
       kpi({ label: "Overdue", value: num(s.overdue), tone: num(s.overdue) ? "kpi-danger" : "", icon: "alert", href: "#tasks/overdue" }),
-      kpi({ label: "Pending approvals", value: num(s.pending_approvals), tone: num(s.pending_approvals) ? "kpi-warn" : "", icon: "shield", href: "#approvals" }),
-      kpi({ label: "In office today", value: att ? `${att.present}/${att.total}` : "—", sub: att ? `${att.late} late` : "", icon: "clock", href: "#attendance" }),
     ].join("");
     fill("tasks", async () => {
       if (brief.status !== "fulfilled") throw brief.reason;
@@ -344,12 +342,10 @@
     const b = brief.status === "fulfilled" ? brief.value : { summary: {} };
     const s = b.summary;
     document.getElementById("dash-kpis").innerHTML = [
-      kpi({ label: "Needs attention", value: num(s.overdue) + num(s.due_today), sub: "overdue + due today", tone: num(s.overdue) ? "kpi-danger" : "", icon: "alert", href: "#tasks/all" }),
       kpi({ label: "Open tasks", value: num(s.open_tasks), icon: "list", href: "#tasks/all" }),
       kpi({ label: "Overdue", value: num(s.overdue), tone: num(s.overdue) ? "kpi-danger" : "", icon: "alert", href: "#tasks/overdue" }),
       kpi({ label: "Due in 3 days", value: num(s.due_soon), icon: "cal" }),
       kpi({ label: "Pending approvals", value: num(s.pending_approvals), tone: num(s.pending_approvals) ? "kpi-warn" : "", icon: "shield", href: "#approvals" }),
-      kpi({ label: "Waiting on others", value: num(s.waiting_on), icon: "pause" }),
     ].join("");
     fill("attention", async () => {
       if (brief.status !== "fulfilled") throw brief.reason;
@@ -396,12 +392,10 @@
     const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
     const dueToday = open.filter((t) => String(t.deadline || "").slice(0, 10) === iso);
     const overdue = open.filter(isOverdue);
-    const blocked = open.filter((t) => ["waiting_on", "blocked"].includes(t.status));
     document.getElementById("dash-kpis").innerHTML = [
       kpi({ label: "My open tasks", value: open.length, icon: "list", href: "#tasks/mine" }),
       kpi({ label: "Due today", value: dueToday.length, icon: "cal" }),
       kpi({ label: "Overdue", value: overdue.length, tone: overdue.length ? "kpi-danger" : "", icon: "alert" }),
-      kpi({ label: "Waiting or blocked", value: blocked.length, icon: "pause" }),
       kpi({ label: "Office time today", value: statusResult.status === "fulfilled" ? formatDuration(statusResult.value.today_confirmed_seconds) : "—", icon: "clock", href: "#attendance" }),
     ].join("");
     fill("my-attendance", async () => {

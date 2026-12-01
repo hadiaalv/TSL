@@ -191,6 +191,56 @@ class WorkspaceEventApiTests(unittest.TestCase):
         self.assertEqual(report.status_code, 200, report.text)
         self.assertEqual(report.json()["totals"]["tasks"], 2)
 
+    def test_employee_report_includes_assigned_tasks_with_and_without_logged_time(self):
+        completed = db.create_task(
+            business_id=self.brand_one["id"],
+            title="Completed and tracked",
+            status="done",
+            actor_user_id=self.admin["id"],
+            assignee_ids=[self.employee["id"]],
+        )
+        pending = db.create_task(
+            business_id=self.brand_one["id"],
+            title="Pending without time",
+            actor_user_id=self.admin["id"],
+            assignee_ids=[self.employee["id"]],
+        )
+        now = datetime.now(timezone.utc)
+        with db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO task_time_entries
+                    (id, task_id, user_id, department_id, started_at, ended_at)
+                VALUES (?, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    "report-time-entry",
+                    completed["id"],
+                    self.employee["id"],
+                    (now - timedelta(hours=2)).isoformat(),
+                    (now - timedelta(hours=1)).isoformat(),
+                ),
+            )
+        report = self.admin_client.get(
+            "/api/reports/overview",
+            params={
+                "start": (now - timedelta(days=1)).isoformat(),
+                "end": (now + timedelta(days=1)).isoformat(),
+            },
+        )
+
+        self.assertEqual(report.status_code, 200, report.text)
+        employee = next(
+            row for row in report.json()["by_employee"]
+            if row["user_id"] == self.employee["id"]
+        )
+        self.assertEqual(employee["assigned_tasks"], 2)
+        self.assertEqual(employee["completed_tasks"], 1)
+        self.assertEqual(employee["open_tasks"], 1)
+        self.assertEqual(employee["tasks_with_time"], 1)
+        self.assertEqual(employee["tasks_without_time"], 1)
+        self.assertEqual(employee["seconds"], 3600)
+
 
 if __name__ == "__main__":
     unittest.main()
