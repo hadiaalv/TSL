@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import base64
 import logging
@@ -11,6 +12,8 @@ import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
@@ -51,6 +54,7 @@ app = FastAPI(
     title="The Social Links",
     version="0.1.0",
 )
+_task_reminder_scheduler_task: Optional[asyncio.Task[None]] = None
 
 
 def _google():
@@ -159,6 +163,31 @@ def startup() -> None:
         db.seed_demo_data()
 
     db.seed_ncc_brand_portfolio()
+    global _task_reminder_scheduler_task
+    if _task_reminder_scheduler_task is None or _task_reminder_scheduler_task.done():
+        _task_reminder_scheduler_task = asyncio.create_task(_run_task_reminder_scheduler())
+
+
+async def _run_task_reminder_scheduler() -> None:
+    while True:
+        try:
+            db.process_task_reminders()
+        except Exception:
+            logging.getLogger(__name__).exception("Task reminder scheduler pass failed")
+        await asyncio.sleep(60)
+
+
+@app.on_event("shutdown")
+async def shutdown_task_reminder_scheduler() -> None:
+    global _task_reminder_scheduler_task
+    if _task_reminder_scheduler_task is None:
+        return
+    _task_reminder_scheduler_task.cancel()
+    try:
+        await _task_reminder_scheduler_task
+    except asyncio.CancelledError:
+        pass
+    _task_reminder_scheduler_task = None
 
 
 # ── Schemas ─────────────────────────────────────────────────
@@ -246,10 +275,12 @@ class BrandSopPatch(BaseModel):
 
 
 class WorkspaceEventIn(BaseModel):
-    business_id: str
+    business_id: Optional[str] = None
+    business_ids: list[str] = Field(default_factory=list)
     title: str = Field(min_length=1, max_length=180)
     event_type: str = Field(default="event", max_length=40)
     starts_at: datetime
+    ends_at: Optional[datetime] = None
     notes: str = Field(default="", max_length=2000)
 
 
@@ -347,6 +378,14 @@ class NotificationSoundIn(BaseModel):
     enabled: bool
 
 
+class TaskReminderSettingsIn(BaseModel):
+    interval_minutes: int = Field(ge=5, le=1440)
+
+
+class GoogleSheetSettingsIn(BaseModel):
+    spreadsheet_url: str = Field(min_length=1, max_length=500)
+
+
 class ApprovalDecision(BaseModel):
     approved: Optional[bool] = None
     action: Optional[str] = None
@@ -376,6 +415,7 @@ class ProfilePatch(BaseModel):
     display_name: Optional[str] = Field(default=None, max_length=120)
     preferred_name: Optional[str] = Field(default=None, max_length=80)
     designation: Optional[str] = Field(default=None, max_length=120)
+    timezone: Optional[str] = Field(default=None, max_length=64)
 
 
 # ── Auth ────────────────────────────────────────────────────
@@ -476,6 +516,16 @@ def update_my_profile(request: Request, body: ProfilePatch) -> dict[str, Any]:
         fields["preferred_name"] = body.preferred_name.strip()
     if body.designation is not None:
         fields["designation"] = body.designation.strip()
+    if body.timezone is not None:
+        timezone_name = body.timezone.strip()
+        try:
+            ZoneInfo(timezone_name)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise HTTPException(
+                422,
+                "timezone must be a valid IANA timezone, such as America/Los_Angeles",
+            ) from exc
+        fields["timezone"] = timezone_name
     updated = db.update_user(str(user["id"]), **fields)
     if not updated:
         raise HTTPException(404, "User not found")
@@ -579,6 +629,25 @@ def _admin_user_row(
         )
         or 0,
     }
+
+
+@app.get("/api/admin/task-reminder-settings")
+def get_task_reminder_settings(request: Request) -> dict[str, int]:
+    auth.require_super_admin(request)
+    return {"interval_minutes": db.task_reminder_interval_minutes()}
+
+
+@app.put("/api/admin/task-reminder-settings")
+def update_task_reminder_settings(
+    request: Request,
+    body: TaskReminderSettingsIn,
+) -> dict[str, int]:
+    actor = auth.require_super_admin(request)
+    interval = db.set_task_reminder_interval_minutes(
+        body.interval_minutes,
+        str(actor["id"]),
+    )
+    return {"interval_minutes": interval}
 
 
 @app.get("/api/admin/overview")
@@ -889,6 +958,48 @@ def _require_business_access(user: dict[str, Any], business_id: str) -> dict[str
     return business
 
 
+def _event_task_scope(
+    event_id: Optional[str],
+    user: dict[str, Any],
+) -> Optional[tuple[list[str], str, str]]:
+    if not event_id:
+        return None
+    event = db.get_workspace_event(event_id)
+    if not event:
+        raise HTTPException(404, "Event not found")
+    business_ids = [str(value) for value in event.get("business_ids", [])]
+    if not auth.is_super_admin(user) and user.get("role") != "admin":
+        visible = _visible_business_ids(user)
+        business_ids = [business_id for business_id in business_ids if business_id in visible]
+    if not business_ids:
+        raise HTTPException(404, "Event not found")
+    start_date = str(event["starts_at"])[:10]
+    end_date = str(event.get("ends_at") or event["starts_at"])[:10]
+    return business_ids, start_date, end_date
+
+
+def _google_sheet_id(value: str) -> str:
+    value = value.strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{20,}", value):
+        return value
+    parsed = urlparse(value)
+    if parsed.scheme != "https" or parsed.hostname != "docs.google.com":
+        raise HTTPException(
+            422,
+            "Enter a Google Sheets URL or spreadsheet ID.",
+        )
+    match = re.fullmatch(
+        r"/spreadsheets/d/([A-Za-z0-9_-]{20,})(?:/.*)?",
+        parsed.path,
+    )
+    if not match:
+        raise HTTPException(
+            422,
+            "The URL must point to a Google spreadsheet.",
+        )
+    return match.group(1)
+
+
 @app.get("/api/businesses")
 def businesses(request: Request) -> list[dict[str, Any]]:
     user = auth.require_user(request)
@@ -1154,6 +1265,7 @@ def visit_business(request: Request, business_id: str) -> dict[str, bool]:
 def workspace_events(
     request: Request,
     business_id: Optional[str] = None,
+    include_past: bool = False,
     limit: int = Query(default=100, ge=1, le=250),
 ) -> list[dict[str, Any]]:
     user = auth.require_user(request)
@@ -1164,7 +1276,7 @@ def workspace_events(
         if auth.is_super_admin(user) or user.get("role") == "admin"
         else sorted(_visible_business_ids(user))
     )
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    now = None if include_past else datetime.now(timezone.utc).isoformat(timespec="seconds")
     return db.list_workspace_events(
         business_id=business_id,
         business_ids=visible_business_ids,
@@ -1179,22 +1291,96 @@ def create_workspace_event(
     body: WorkspaceEventIn,
 ) -> dict[str, Any]:
     user = auth.require_task_manager(request)
-    if not db.get_business(body.business_id):
-        raise HTTPException(400, "Choose an existing brand.")
+    business_ids = list(dict.fromkeys(
+        body.business_ids or ([body.business_id] if body.business_id else [])
+    ))
+    if not business_ids:
+        raise HTTPException(422, "Choose at least one participating brand.")
+    available_business_ids = {str(item["id"]) for item in db.list_businesses()}
+    if not set(business_ids).issubset(available_business_ids):
+        raise HTTPException(422, "Choose only existing brands.")
     title = body.title.strip()
     if not title:
         raise HTTPException(422, "Event title cannot be empty.")
     starts_at = body.starts_at
     if starts_at.tzinfo is None:
         starts_at = starts_at.replace(tzinfo=timezone.utc)
+    ends_at = body.ends_at
+    if ends_at and ends_at.tzinfo is None:
+        ends_at = ends_at.replace(tzinfo=timezone.utc)
+    if ends_at and ends_at < starts_at:
+        raise HTTPException(422, "Event end must be on or after its start.")
     return db.create_workspace_event(
-        business_id=body.business_id,
+        business_id=business_ids[0],
+        business_ids=business_ids,
         title=title,
         event_type=body.event_type.strip() or "event",
         starts_at=starts_at.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        ends_at=ends_at.astimezone(timezone.utc).isoformat(timespec="seconds") if ends_at else None,
         notes=body.notes.strip(),
         created_by=str(user["id"]),
     )
+
+
+@app.get("/api/events/{event_id}")
+def get_workspace_event(request: Request, event_id: str) -> dict[str, Any]:
+    user = auth.require_user(request)
+    event = db.get_workspace_event(event_id)
+    if not event:
+        raise HTTPException(404, "Event not found")
+    visible_businesses = _visible_business_ids(user)
+    if not set(event["business_ids"]).intersection(visible_businesses):
+        raise HTTPException(404, "Event not found")
+    return event
+
+
+@app.patch("/api/events/{event_id}")
+def update_workspace_event(
+    request: Request,
+    event_id: str,
+    body: WorkspaceEventIn,
+) -> dict[str, Any]:
+    user = auth.require_task_manager(request)
+    business_ids = list(dict.fromkeys(
+        body.business_ids or ([body.business_id] if body.business_id else [])
+    ))
+    if not business_ids:
+        raise HTTPException(422, "Choose at least one participating brand.")
+    available_business_ids = {str(item["id"]) for item in db.list_businesses()}
+    if not set(business_ids).issubset(available_business_ids):
+        raise HTTPException(422, "Choose only existing brands.")
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(422, "Event title cannot be empty.")
+    starts_at = body.starts_at
+    if starts_at.tzinfo is None:
+        starts_at = starts_at.replace(tzinfo=timezone.utc)
+    ends_at = body.ends_at
+    if ends_at and ends_at.tzinfo is None:
+        ends_at = ends_at.replace(tzinfo=timezone.utc)
+    if ends_at and ends_at < starts_at:
+        raise HTTPException(422, "Event end must be on or after its start.")
+    event = db.update_workspace_event(
+        event_id,
+        business_ids=business_ids,
+        title=title,
+        event_type=body.event_type.strip() or "event",
+        starts_at=starts_at.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        ends_at=ends_at.astimezone(timezone.utc).isoformat(timespec="seconds") if ends_at else None,
+        notes=body.notes.strip(),
+        updated_by=str(user["id"]),
+    )
+    if not event:
+        raise HTTPException(404, "Event not found")
+    return event
+
+
+@app.delete("/api/events/{event_id}")
+def delete_workspace_event(request: Request, event_id: str) -> dict[str, bool]:
+    auth.require_super_admin(request)
+    if not db.delete_workspace_event(event_id):
+        raise HTTPException(404, "Event not found")
+    return {"ok": True}
 
 
 @app.get("/api/activity")
@@ -1400,6 +1586,7 @@ def _validate_approver(approver_user_id: Optional[str], actor_id: str) -> Option
 def tasks(
     request: Request,
     business_id: Optional[str] = None,
+    event_id: Optional[str] = None,
     status: Optional[str] = None,
     open_only: bool = True,
     department_id: Optional[str] = None,
@@ -1419,8 +1606,17 @@ def tasks(
     user = auth.require_user(request)
     if view and view not in TASK_VIEWS:
         raise HTTPException(422, "Invalid view")
+    event_scope = _event_task_scope(event_id, user)
+    business_ids = None
+    if event_scope:
+        business_ids, event_start, event_end = event_scope
+        due_from = max(value for value in (due_from, event_start) if value)
+        due_to = min(value for value in (due_to, event_end) if value)
+        if due_from > due_to:
+            return []
     return db.list_tasks(
         business_id=business_id,
+        business_ids=business_ids,
         status=status,
         open_only=open_only and view != "completed",
         department_id=department_id,
@@ -1988,6 +2184,7 @@ def reports_overview(
     end: str,
     department_id: Optional[str] = None,
     user_id: Optional[str] = None,
+    event_id: Optional[str] = None,
     status: Optional[str] = None,
     priority: Optional[str] = None,
     completion: Optional[str] = None,
@@ -1995,12 +2192,16 @@ def reports_overview(
     actor = auth.require_super_admin(request)
     if completion not in (None, "", "completed", "pending"):
         raise HTTPException(422, "completion must be completed or pending")
+    event_scope = _event_task_scope(event_id, actor)
     start_s, end_s = _report_window(start, end)
     return db.reports_overview(
         start_s,
         end_s,
         viewer=actor,
         department_id=department_id or None,
+        business_ids=event_scope[0] if event_scope else None,
+        due_from=event_scope[1] if event_scope else None,
+        due_to=event_scope[2] if event_scope else None,
         user_id=user_id or None,
         status=status or None,
         priority=priority or None,
@@ -2187,12 +2388,16 @@ def announcements(request: Request) -> list[dict[str, Any]]:
 @app.post("/api/announcements")
 def create_announcement(request: Request, body: AnnouncementIn) -> dict[str, Any]:
     actor = auth.require_super_admin(request)
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(422, "Announcement title cannot be empty.")
     if body.audience == "departments" and not body.department_ids:
         raise HTTPException(422, "Select at least one department")
     if body.audience == "users" and not body.user_ids:
         raise HTTPException(422, "Select at least one employee")
+    _validate_announcement_targets(body)
     return db.create_announcement(
-        title=body.title.strip(),
+        title=title,
         content=body.content.strip(),
         importance=body.importance,
         audience=body.audience,
@@ -2204,6 +2409,68 @@ def create_announcement(request: Request, body: AnnouncementIn) -> dict[str, Any
         pinned=body.pinned,
         created_by=str(actor["id"]),
     )
+
+
+def _validate_announcement_targets(body: AnnouncementIn) -> None:
+    if body.audience == "departments":
+        available = {item["id"] for item in db.list_departments()}
+        if not set(body.department_ids).issubset(available):
+            raise HTTPException(422, "Select only active departments.")
+    elif body.audience == "users":
+        available = {item["id"] for item in db.list_users(include_inactive=False)}
+        if not set(body.user_ids).issubset(available):
+            raise HTTPException(422, "Select only active employees.")
+
+
+@app.get("/api/announcements/{announcement_id}")
+def get_announcement(request: Request, announcement_id: str) -> dict[str, Any]:
+    auth.require_super_admin(request)
+    announcement = db.get_announcement(announcement_id)
+    if not announcement:
+        raise HTTPException(404, "Announcement not found")
+    return announcement
+
+
+@app.put("/api/announcements/{announcement_id}")
+def update_announcement(
+    request: Request,
+    announcement_id: str,
+    body: AnnouncementIn,
+) -> dict[str, Any]:
+    actor = auth.require_super_admin(request)
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(422, "Announcement title cannot be empty.")
+    if body.audience == "departments" and not body.department_ids:
+        raise HTTPException(422, "Select at least one department")
+    if body.audience == "users" and not body.user_ids:
+        raise HTTPException(422, "Select at least one employee")
+    _validate_announcement_targets(body)
+    announcement = db.update_announcement(
+        announcement_id,
+        title=title,
+        content=body.content.strip(),
+        importance=body.importance,
+        audience=body.audience,
+        department_ids=body.department_ids,
+        user_ids=body.user_ids,
+        attachment_url=body.attachment_url.strip(),
+        publish_at=body.publish_at,
+        expires_at=body.expires_at,
+        pinned=body.pinned,
+        updated_by=str(actor["id"]),
+    )
+    if not announcement:
+        raise HTTPException(404, "Announcement not found")
+    return announcement
+
+
+@app.delete("/api/announcements/{announcement_id}")
+def delete_announcement(request: Request, announcement_id: str) -> dict[str, bool]:
+    auth.require_super_admin(request)
+    if not db.delete_announcement(announcement_id):
+        raise HTTPException(404, "Announcement not found")
+    return {"ok": True}
 
 
 @app.post("/api/announcements/{announcement_id}/read")
@@ -2223,6 +2490,7 @@ def notifications(request: Request, filter: str = "all", limit: int = 50) -> dic
     return {
         "items": rows,
         "unread_count": db.count_unread_notifications(str(user["id"])),
+        "unread_by_type": db.count_unread_notifications_by_type(str(user["id"])),
         "sound_enabled": db.notification_sound_enabled(str(user["id"])),
     }
 
@@ -2796,6 +3064,141 @@ def google_calendar(
             502,
             "Google could not be reached or access was refused. Reconnect Google in Integrations and try again.",
         ) from e
+
+
+@app.get("/api/google/sheets/settings")
+def google_sheet_settings(request: Request) -> dict[str, Any]:
+    auth.require_super_admin(request)
+    stored = db.google_sheet_sync_settings()
+    spreadsheet_id = stored["spreadsheet_id"] or ""
+    return {
+        "spreadsheet_url": (
+            f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"
+            if spreadsheet_id
+            else ""
+        ),
+        "last_synced_at": stored["last_synced_at"],
+    }
+
+
+@app.put("/api/google/sheets/settings")
+def update_google_sheet_settings(
+    request: Request,
+    body: GoogleSheetSettingsIn,
+) -> dict[str, Any]:
+    actor = auth.require_super_admin(request)
+    spreadsheet_id = _google_sheet_id(body.spreadsheet_url)
+    db.set_google_sheet_sync_settings(spreadsheet_id, str(actor["id"]))
+    return {
+        "spreadsheet_url": (
+            f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"
+        ),
+        "last_synced_at": None,
+    }
+
+
+@app.post("/api/google/sheets/import")
+def import_google_sheet(request: Request) -> dict[str, Any]:
+    actor = auth.require_super_admin(request)
+    stored = db.google_sheet_sync_settings()
+    spreadsheet_id = stored["spreadsheet_id"]
+    if not spreadsheet_id:
+        raise HTTPException(400, "Save a Google Sheets URL before importing.")
+
+    from app.integrations.google_sheet_import import (
+        download_public_spreadsheet,
+        normalize_brand_name,
+        parse_master_plan,
+    )
+
+    try:
+        workbook = download_public_spreadsheet(spreadsheet_id)
+        parsed = parse_master_plan(workbook)
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    businesses: dict[str, list[dict[str, Any]]] = {}
+    for business in db.list_businesses(active_only=False):
+        businesses.setdefault(normalize_brand_name(business["name"]), []).append(business)
+    departments = {
+        " ".join(department["name"].casefold().split()): department["id"]
+        for department in db.list_departments()
+    }
+
+    counts = {
+        "created_tasks": 0,
+        "unchanged_tasks": 0,
+        "conflicting_tasks": 0,
+        "created_events": 0,
+        "unchanged_events": 0,
+        "conflicting_events": 0,
+    }
+    unmatched_brands: set[str] = set()
+    missing_departments: set[str] = set()
+    for candidate in parsed["tasks"]:
+        matches = businesses.get(normalize_brand_name(candidate["brand_name"]), [])
+        if len(matches) != 1:
+            unmatched_brands.add(str(candidate["brand_name"]))
+            continue
+        department_name = str(candidate["department_name"])
+        department_id = departments.get(" ".join(department_name.casefold().split()))
+        if not department_id:
+            missing_departments.add(department_name)
+        status, _ = db.import_google_sheet_task(
+            source_ref=str(candidate["source_ref"]),
+            business_id=str(matches[0]["id"]),
+            title=str(candidate["title"]),
+            deadline=str(candidate["deadline"]),
+            department_id=department_id,
+            notes=str(candidate["notes"]),
+            actor_user_id=str(actor["id"]),
+        )
+        counts[{
+            "created": "created_tasks",
+            "unchanged": "unchanged_tasks",
+            "conflict": "conflicting_tasks",
+        }[status]] += 1
+
+    for candidate in parsed["events"]:
+        business_ids: list[str] = []
+        for business_name in candidate["business_names"]:
+            matches = businesses.get(normalize_brand_name(business_name), [])
+            if len(matches) != 1:
+                unmatched_brands.add(str(business_name))
+                business_ids = []
+                break
+            business_ids.append(str(matches[0]["id"]))
+        if not business_ids:
+            continue
+        status, _ = db.import_google_sheet_event(
+            source_ref=str(candidate["source_ref"]),
+            title=str(candidate["title"]),
+            event_type=str(candidate["event_type"]),
+            starts_at=str(candidate["starts_at"]),
+            business_ids=business_ids,
+            notes=str(candidate["notes"]),
+        )
+        counts[{
+            "created": "created_events",
+            "unchanged": "unchanged_events",
+            "conflict": "conflicting_events",
+        }[status]] += 1
+
+    db.record_google_sheet_sync()
+    return {
+        **counts,
+        "unmatched_brands": sorted(unmatched_brands),
+        "missing_departments": sorted(missing_departments),
+        "skipped_event_notes": len(parsed["skipped_event_notes"]),
+        "event_note_samples": [
+            item["text"] for item in parsed["skipped_event_notes"][:5]
+        ],
+        "spreadsheet_url": (
+            f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"
+        ),
+    }
 
 
 @app.get("/api/google/drive")

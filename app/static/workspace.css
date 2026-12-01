@@ -124,7 +124,11 @@ body.drawer-open { overflow: hidden; }
   display: flex; gap: 8px; align-items: center; justify-content: space-between; background: var(--bg-elev);
   border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
 }
-.notif-row.unread { border-left: 4px solid var(--accent); background: #f3f8ff; }
+.notif-row.unread { border-left: 4px solid var(--accent);
+}
+.announcement-card.notification-focus {
+outline: 2px solid var(--accent);
+outline-offset: 3px; background: #f3f8ff; }
 .notif-main { flex: 1; text-align: left; background: none; border: 0; cursor: pointer; display: grid; gap: 4px; font: inherit; color: inherit; }
 .notif-type { font-size: .7rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 700; }
 

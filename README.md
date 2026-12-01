@@ -66,6 +66,8 @@ Tasks belong to departments (seeded: Content Writing & Planning, Graphic Designi
 - Only the Super Admin creates users and manages roles, departments, memberships, brands, and integrations. Admins manage tasks within their departments; Operators can update status and checklist progress only on tasks assigned to them.
 - Assignees must be active members of the task's department. Any signed-in user can comment, but task notifications are sent only to newly assigned people.
 - Views: `#tasks/mine|all|unassigned|completed|overdue`, `#dept/<id>` Kanban boards, `#notifications`, `#reports`, `#deptmgmt`.
+- Task boards and Super Admin reports can filter by event. Event filtering includes tasks for the event's brands whose due dates fall inclusively within the event's date range; tasks are not directly linked to events.
+- Super Admins can set the recurring task reminder interval in Admin settings (5–1440 minutes). Reminders stop for completed/cancelled tasks and removed assignees. Set an IANA time zone in Profile settings to display each deadline locally; the default is UTC.
 - Time is always logged to the user who moved the task to In Progress, never the task creator.
 - Users can update their profile photo, preferred name, and designation from **Profile settings** in the account menu. Profile photos load through the API so split frontend/backend deployments serve them from the backend. While the workspace is open, notifications sync every 10 seconds and on reconnect or tab focus; unread items remain in the inbox. Optional desktop alerts require browser permission.
 

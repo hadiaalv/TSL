@@ -20,6 +20,7 @@
   const EVENT_LABEL = {
     assignment: "Assigned", review: "Review requested", unassignment: "Removed", reassignment: "Reassigned",
     mention: "Mentioned", comment: "New comment", approval: "Approval", admin: "Admin update",
+    event: "Event", event_update: "Event updated",
   };
 
   const state = {
@@ -32,8 +33,9 @@
     businesses: [],
     reminderShown: false,
     route: null,
-    filters: { department: "", assignee: "", business: "", text: "", priority: "", status: "", due: "", overdue: false },
+    filters: { department: "", assignee: "", business: "", event: "", text: "", priority: "", status: "", due: "", overdue: false },
     tasks: [],
+    events: [],
     notifFilter: "all",
     drawerTaskId: null,
   };
@@ -113,6 +115,12 @@
       state.businesses = [];
       toast(`Could not load brands: ${error.message}`);
     }
+    try {
+      state.events = await api("/api/events?include_past=true&limit=250");
+    } catch (error) {
+      state.events = [];
+      toast(`Could not load events for task filters: ${error.message}`);
+    }
     if (state.route) onRoute(state.route);
     showPendingTaskReminder().catch((error) => toast(`Could not load pending-task reminders: ${error.message}`));
   }
@@ -151,7 +159,7 @@
     if (route.view === "workspace") renderWorkspace().catch((e) => toast(e.message));
     else if (route.view === "notifications") renderNotifications().catch((e) => toast(e.message));
     else if (route.view === "announcements") renderAnnouncements().catch((e) => toast(e.message));
-    else if (route.view === "reports") renderReports();
+    else if (route.view === "reports") renderReports().catch((e) => toast(e.message));
     else if (route.view === "deptmgmt") renderDeptMgmt().catch((e) => toast(e.message));
     if (route.view === "workspace") {
       const t = $("#page-title");
@@ -175,6 +183,7 @@
       if (f.department) p.set("department_id", f.department);
     }
     if (f.business) p.set("business_id", f.business);
+    if (f.event) p.set("event_id", f.event);
     if (f.assignee && state.canManageTasks) p.set("assignee_id", f.assignee);
     if (f.priority) p.set("priority", f.priority);
     if (f.status) p.set("status", f.status);
@@ -208,6 +217,7 @@
       <div class="ws-filters">
         <input type="search" id="ws-text" placeholder="Filter by title…" value="${esc(f.text)}" aria-label="Filter by title" />
         <select id="ws-business" aria-label="Brand"><option value="">All brands</option>${state.businesses.map((b) => `<option value="${esc(b.id)}"${f.business === b.id ? " selected" : ""}>${esc(b.name)}</option>`).join("")}</select>
+        <select id="ws-event" aria-label="Event"><option value="">All events</option>${state.events.map((event) => `<option value="${esc(event.id)}"${f.event === event.id ? " selected" : ""}>${esc(event.title)} · ${esc(fmtDate(event.starts_at))} · ${esc((event.business_names || []).join(", "))}</option>`).join("")}</select>
         ${isDept ? "" : `<select id="ws-dept" aria-label="Department"><option value="">All departments</option>${state.departments.map((d) => `<option value="${esc(d.id)}"${f.department === d.id ? " selected" : ""}>${esc(d.name)}</option>`).join("")}</select>`}
         ${state.canManageTasks ? `<select id="ws-assignee" aria-label="Assignee"><option value="">Anyone</option>${state.members.map((m) => `<option value="${esc(m.id)}"${f.assignee === m.id ? " selected" : ""}>${esc(m.display_name)}</option>`).join("")}</select>` : ""}
         <select id="ws-priority" aria-label="Priority"><option value="">Any priority</option>${[["P0","Critical"],["P1","High"],["P2","Medium"],["P3","Low"]].map(([v,l]) => `<option value="${v}"${f.priority===v?" selected":""}>${l}</option>`).join("")}</select>
@@ -219,7 +229,7 @@
       <div id="ws-board" class="ws-board" aria-live="polite"><p class="muted">Loading tasks…</p></div>`;
     $("#ws-new-task")?.addEventListener("click", () => openTask(null, { department_id: isDept ? route.departmentId : "" }));
     $("#ws-text").addEventListener("input", (e) => { state.filters.text = e.target.value; paintBoard(); });
-    ["ws-business:business", "ws-dept:department", "ws-assignee:assignee"].forEach((pair) => {
+    ["ws-business:business", "ws-event:event", "ws-dept:department", "ws-assignee:assignee"].forEach((pair) => {
       const [id, key] = pair.split(":");
       $(`#${id}`)?.addEventListener("change", (e) => { state.filters[key] = e.target.value; renderWorkspace(); });
     });
@@ -229,7 +239,7 @@
     });
     $("#ws-overdue")?.addEventListener("change", (e) => { state.filters.overdue = e.target.checked; renderWorkspace(); });
     $("#ws-clear-filters")?.addEventListener("click", () => {
-      state.filters = { department: "", assignee: "", business: "", text: "", priority: "", status: "", due: "", overdue: false };
+      state.filters = { department: "", assignee: "", business: "", event: "", text: "", priority: "", status: "", due: "", overdue: false };
       renderWorkspace();
     });
     try {
@@ -684,7 +694,7 @@
       <div class="ws-chips">${tabs}</div>
       <div class="notif-list">${data.items.map((n) => `
         <article class="notif-row${n.read_at ? "" : " unread"}" data-id="${esc(n.id)}">
-          <button type="button" class="notif-main" data-open="${esc(n.task_id || "")}">
+          <button type="button" class="notif-main" data-open="${esc(n.task_id || "")}" data-url="${esc(n.target_url || "")}">
             <span class="notif-type">${esc(EVENT_LABEL[n.notification_type] || n.notification_type)}</span>
             <strong>${esc(n.title)}</strong>
             <span class="notif-meta">${n.department_name ? deptChip(n.department_id, n.department_name) : ""} <span class="muted">by ${esc(n.actor_name || "System")} · ${esc(formatTimestamp(n.created_at))}</span></span>
@@ -707,7 +717,9 @@
         await api(`/api/notifications/${encodeURIComponent(row.dataset.id)}/read`, json("POST"));
         refreshNotifications();
         const id = e.currentTarget.dataset.open;
-        if (id) await openTask(id);
+        const url = e.currentTarget.dataset.url;
+        if (url && window.openNotificationTarget) await window.openNotificationTarget(url);
+        else if (id) await openTask(id);
         renderNotifications().catch(() => {});
       });
     });
@@ -725,15 +737,16 @@
         ${canPublish ? `<button type="button" class="primary-action" id="announcement-create">+ New announcement</button>` : ""}
       </div>
       ${items.length ? items.map((item) => `
-        <article class="announcement-card${item.pinned ? " pinned" : ""}">
+        <article class="announcement-card${item.pinned ? " pinned" : ""}" data-announcement-id="${esc(item.id)}">
           ${item.pinned ? '<span class="priority-pill">Pinned</span>' : ""}
           <h3>${esc(item.title)}</h3>
           <p>${esc(item.content || "No description")}</p>
           <div class="announcement-meta">
-            <span>${esc(item.importance)} · ${esc(formatTimestamp(item.publish_at))}</span>
+            <span>${esc(item.importance)} · ${esc(formatTimestamp(item.publish_at))}${item.expires_at ? ` · Expires ${esc(formatTimestamp(item.expires_at))}` : ""}</span>
             ${item.attachment_url ? `<a href="${esc(item.attachment_url)}" target="_blank" rel="noopener noreferrer">Attachment</a>` : ""}
           </div>
           ${canPublish && item.recipient_stats ? `<div class="announcement-stats">Targeted ${item.recipient_stats.targeted} · Read ${item.recipient_stats.read} · Unread ${item.recipient_stats.unread}</div>` : ""}
+          ${canPublish ? `<div class="drawer-actions"><button type="button" class="ghost" data-announcement-edit="${esc(item.id)}">Edit</button><button type="button" class="ghost" data-announcement-delete="${esc(item.id)}">Delete</button></div>` : ""}
           ${!canPublish ? `<button type="button" class="ghost" data-announcement-read="${esc(item.id)}"${item.acknowledged_at ? " disabled" : ""}>${item.acknowledged_at ? "Acknowledged" : "Mark as read"}</button>` : ""}
         </article>`).join("") : '<p class="muted">No announcements.</p>'}`;
     root.querySelectorAll("[data-announcement-read]").forEach((button) => button.addEventListener("click", async () => {
@@ -742,54 +755,128 @@
       refreshNotifications();
     }));
     $("#announcement-create")?.addEventListener("click", () => openAnnouncementForm(root));
+    root.querySelectorAll("[data-announcement-edit]").forEach((button) => button.addEventListener("click", async () => {
+      try {
+        const item = await api(`/api/announcements/${encodeURIComponent(button.dataset.announcementEdit)}`);
+        openAnnouncementForm(root, item);
+      } catch (error) { toast(error.message); }
+    }));
+    root.querySelectorAll("[data-announcement-delete]").forEach((button) => button.addEventListener("click", async () => {
+      const id = button.dataset.announcementDelete;
+      if (!window.confirm("Delete this announcement? This cannot be undone.")) return;
+      button.disabled = true;
+      try {
+        await api(`/api/announcements/${encodeURIComponent(id)}`, { method: "DELETE" });
+        toast("Announcement deleted");
+        await renderAnnouncements();
+        refreshNotifications();
+      } catch (error) {
+        button.disabled = false;
+        toast(error.message);
+      }
+    }));
   }
 
-  function openAnnouncementForm(root) {
-    const departmentOptions = state.departments.map((d) => `<label><input type="checkbox" name="department_ids" value="${esc(d.id)}"> ${esc(d.name)}</label>`).join("");
+  async function openAnnouncement(announcementId) {
+    if (typeof setRoute === "function") setRoute("announcements");
+    await renderAnnouncements();
+    const root = $("#announcements-root");
+    const card = [...(root?.querySelectorAll("[data-announcement-id]") || [])]
+      .find((item) => item.dataset.announcementId === announcementId);
+    if (!card) throw new Error("This announcement is no longer available.");
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+    card.classList.add("notification-focus");
+    window.setTimeout(() => card.classList.remove("notification-focus"), 2500);
+  }
+
+  function openAnnouncementForm(root, item = null) {
+    $("#announcement-form")?.remove();
+    const departmentIds = new Set(item?.department_ids || []);
+    const userIds = new Set(item?.user_ids || []);
+    const departmentOptions = state.departments.map((d) => `<label><input type="checkbox" name="department_ids" value="${esc(d.id)}"${departmentIds.has(d.id) ? " checked" : ""}> ${esc(d.name)}</label>`).join("");
+    const userOptions = state.members.map((user) => `<label><input type="checkbox" name="user_ids" value="${esc(user.id)}"${userIds.has(user.id) ? " checked" : ""}> ${esc(user.display_name || user.username)}</label>`).join("");
+    const dateInput = (value) => {
+      if (!value) return "";
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return "";
+      return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    };
     root.insertAdjacentHTML("afterbegin", `
       <form id="announcement-form" class="announcement-form">
-        <h3>Publish announcement</h3>
-        <label>Title<input name="title" required maxlength="160"></label>
-        <label>Content<textarea name="content" rows="5" maxlength="20000"></textarea></label>
-        <label>Importance<select name="importance"><option value="normal">Normal</option><option value="important">Important</option><option value="critical">Critical</option></select></label>
-        <label>Audience<select name="audience" id="announcement-audience"><option value="all">All employees</option><option value="departments">Selected departments</option><option value="users">Selected employees</option></select></label>
+        <h3>${item ? "Edit announcement" : "Publish announcement"}</h3>
+        <label>Title<input name="title" required maxlength="160" value="${esc(item?.title || "")}"></label>
+        <label>Description<textarea name="content" rows="5" maxlength="20000">${esc(item?.content || "")}</textarea></label>
+        <label>Priority<select name="importance"><option value="normal"${item?.importance === "normal" || !item ? " selected" : ""}>Normal</option><option value="important"${item?.importance === "important" ? " selected" : ""}>Important</option><option value="critical"${item?.importance === "critical" ? " selected" : ""}>Critical</option></select></label>
+        <label>Audience<select name="audience" id="announcement-audience"><option value="all"${item?.audience === "all" || !item ? " selected" : ""}>All employees</option><option value="departments"${item?.audience === "departments" ? " selected" : ""}>Selected departments</option><option value="users"${item?.audience === "users" ? " selected" : ""}>Selected employees</option></select></label>
         <fieldset id="announcement-departments"><legend>Departments</legend>${departmentOptions}</fieldset>
-        <label>Attachment URL<input name="attachment_url" type="url" maxlength="2000"></label>
-        <label><input type="checkbox" name="pinned"> Pin announcement</label>
-        <div class="drawer-actions"><button type="submit" class="primary-action">Publish</button><button type="button" class="ghost" id="announcement-cancel">Cancel</button></div>
+        <fieldset id="announcement-users"><legend>Employees</legend>${userOptions || '<p class="muted">No active employees available.</p>'}</fieldset>
+        <label>Publish date <input name="publish_at" type="datetime-local" value="${esc(dateInput(item?.publish_at))}"></label>
+        <label>Expiry date <input name="expires_at" type="datetime-local" value="${esc(dateInput(item?.expires_at))}"></label>
+        <label>Attachment URL<input name="attachment_url" type="url" maxlength="2000" value="${esc(item?.attachment_url || "")}"></label>
+        <label><input type="checkbox" name="pinned"${item?.pinned ? " checked" : ""}> Pin announcement</label>
+        <div class="drawer-actions"><button type="submit" class="primary-action">${item ? "Save changes" : "Publish"}</button><button type="button" class="ghost" id="announcement-cancel">Cancel</button></div>
       </form>`);
     const form = $("#announcement-form");
     $("#announcement-cancel")?.addEventListener("click", () => form.remove());
+    const syncAudienceFields = () => {
+      const audience = $("#announcement-audience").value;
+      $("#announcement-departments").hidden = audience !== "departments";
+      $("#announcement-users").hidden = audience !== "users";
+    };
+    $("#announcement-audience")?.addEventListener("change", syncAudienceFields);
+    syncAudienceFields();
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (form.dataset.submitting === "true") return;
+      form.dataset.submitting = "true";
+      const submit = form.querySelector('[type="submit"]');
+      submit.disabled = true;
+      const initialLabel = submit.textContent;
+      submit.textContent = item ? "Saving…" : "Publishing…";
       const fd = new FormData(form);
       const audience = fd.get("audience");
       const department_ids = [...form.querySelectorAll('[name="department_ids"]:checked')].map((input) => input.value);
+      const user_ids = [...form.querySelectorAll('[name="user_ids"]:checked')].map((input) => input.value);
+      const localDateToIso = (value) => value ? new Date(value).toISOString() : null;
       try {
-        await api("/api/announcements", json("POST", {
+        await api(item ? `/api/announcements/${encodeURIComponent(item.id)}` : "/api/announcements", json(item ? "PUT" : "POST", {
           title: fd.get("title"),
           content: fd.get("content"),
           importance: fd.get("importance"),
           audience,
           department_ids,
-          user_ids: [],
+          user_ids,
           attachment_url: fd.get("attachment_url"),
+          publish_at: localDateToIso(fd.get("publish_at")),
+          expires_at: localDateToIso(fd.get("expires_at")),
           pinned: fd.has("pinned"),
         }));
-        toast("Announcement published");
+        toast(item ? "Announcement updated" : "Announcement published");
         await renderAnnouncements();
         refreshNotifications();
-      } catch (error) { toast(error.message); }
+      } catch (error) {
+        toast(error.message);
+        form.dataset.submitting = "false";
+        submit.disabled = false;
+        submit.textContent = initialLabel;
+      }
     });
   }
 
   // ── Reports ───────────────────────────────────────────────
-  function renderReports() {
+  async function renderReports() {
     const root = $("#reports-root");
     if (!root) return;
     if (!state.isSA) {
       root.innerHTML = `<p class="form-error">Super admin access required.</p>`;
       return;
+    }
+    let events = [];
+    let eventLoadError = "";
+    try {
+      events = await api("/api/events?include_past=true&limit=250");
+    } catch (error) {
+      eventLoadError = error.message;
     }
     const end = new Date();
     const start = new Date(Date.now() - 6 * 86400000);
@@ -799,12 +886,15 @@
       <form id="report-form" class="ws-filters">
         <label>From <input type="date" name="start" value="${iso(start)}" required /></label>
         <label>To <input type="date" name="end" value="${iso(end)}" required /></label>
+        <select name="event_id" aria-label="Event"><option value="">All events</option>${events.map((event) => `<option value="${esc(event.id)}">${esc(event.title)} · ${esc(fmtDate(event.starts_at))} · ${esc((event.business_names || []).join(", "))}</option>`).join("")}</select>
         <select name="department_id" aria-label="Department"><option value="">All departments</option>${state.departments.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}</select>
         ${state.isSA ? `<select name="user_id" aria-label="Employee"><option value="">All employees</option>${state.members.map((m) => `<option value="${esc(m.id)}">${esc(m.display_name)}</option>`).join("")}</select>` : ""}
         <select name="status" aria-label="Status"><option value="">Any status</option>${Object.entries(STATUS_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+        <select name="priority" aria-label="Priority"><option value="">Any priority</option><option value="P0">Critical</option><option value="P1">High</option><option value="P2">Medium</option><option value="P3">Low</option></select>
         <select name="completion" aria-label="Completed vs pending"><option value="">Completed + pending</option><option value="completed">Completed</option><option value="pending">Pending</option></select>
         <button type="submit" class="primary-action">Run report</button>
       </form>
+      ${eventLoadError ? `<p class="form-error">Event filter unavailable: ${esc(eventLoadError)}</p>` : ""}
       <div id="report-out" class="report-out"><p class="muted">Loading…</p></div>`;
     const run = async () => {
       const fd = new FormData($("#report-form"));
@@ -929,5 +1019,5 @@
     });
   }
 
-  window.TSLWorkspace = { onRoute, onSession, openTask };
+  window.TSLWorkspace = { onRoute, onSession, openTask, openAnnouncement };
 })();

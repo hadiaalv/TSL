@@ -31,6 +31,7 @@
         <button type="button" class="nav-item" data-view="work">Open work</button>
         <button type="button" class="nav-item" data-view="approvals">Approvals</button>
         <button type="button" class="nav-item" data-view="google">Google sync</button>
+        <button type="button" class="nav-item" data-view="settings">Settings</button>
       </nav>
 
       <div class="admin-rail-foot">
@@ -154,6 +155,20 @@
               <span class="muted">Per-user Gmail / Calendar sync</span>
             </div>
             <div id="google-table" class="data-table"></div>
+          </article>
+        </section>
+
+        <section id="view-settings" class="view">
+          <article class="panel admin-panel">
+            <h2>Task reminders</h2>
+            <p class="muted">Reminders are sent to current assignees until the task is completed or cancelled.</p>
+            <form id="task-reminder-form" class="create-grid">
+              <label>Reminder interval in minutes
+                <input id="task-reminder-interval" type="number" min="5" max="1440" step="1" required value="60" />
+              </label>
+              <button type="submit" id="task-reminder-save">Save reminder settings</button>
+            </form>
+            <p id="task-reminder-msg" class="form-msg" role="status" aria-live="polite"></p>
           </article>
         </section>
       </main>

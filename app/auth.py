@@ -163,6 +163,7 @@ def public_user(user: dict[str, Any]) -> dict[str, Any]:
         "display_name": user.get("display_name") or user["username"],
         "preferred_name": user.get("preferred_name") or "",
         "designation": user.get("designation") or "",
+        "timezone": user.get("timezone") or "UTC",
         "profile_photo_url": profile_photo_url,
         "role": role,
         "can_manage_users": role == "super_admin",

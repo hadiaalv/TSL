@@ -418,6 +418,10 @@ a.kpi:hover { transform: translateY(-2px); }
 .slack-form { border-top-color: #e5eaf2; }
 .google-panel { padding: 22px; }
 .google-account-card { border-color: #e5eaf2; border-radius: 12px; }
+.sheet-import-panel { display: grid; gap: 9px; margin-top: 20px; padding-top: 18px; border-top: 1px solid #e5eaf2; }
+.sheet-import-panel h3, .sheet-import-panel p { margin: 0; }
+.sheet-import-panel label { font-size: .82rem; font-weight: 650; }
+.sheet-import-panel input { width: 100%; min-height: 42px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 9px; }
 
 /* Sign-in and administration share the same brand system */
 .login-body {

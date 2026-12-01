@@ -225,7 +225,7 @@ function routeAllowedForRole(route) {
   if (route.view === "brand") {
     return businessesCache.some((business) => business.id === route.businessId);
   }
-  return ["home", "brands", "work", "timelog", "attendance", "notifications", "announcements", "profile"].includes(route.view);
+  return ["home", "brands", "work", "timelog", "attendance", "calendar", "notifications", "announcements", "profile"].includes(route.view);
 }
 
 function setRoute(route, { replace = false } = {}) {
@@ -682,20 +682,41 @@ function renderUpcomingEvents(events) {
         .map(
           (event) => `
       <article class="event-card">
-        <span class="event-date">${esc(formatEventDate(event.starts_at))}</span>
+        <span class="event-date">${esc(formatEventDate(event.starts_at))}${event.ends_at ? ` – ${esc(formatEventDate(event.ends_at))}` : ""}</span>
         <h3>${esc(event.title)}</h3>
-        <p>${esc(event.business_name)}</p>
+        <p>${esc((event.business_names || [event.business_name]).join(", "))}</p>
         <p class="muted">${esc((event.event_type || "event").replace(/_/g, " "))}</p>
+        ${currentCanManageTasks ? `<div class="drawer-actions"><button type="button" class="ghost" data-event-edit="${esc(event.id)}">Edit</button>${currentUserRole === "super_admin" ? `<button type="button" class="ghost" data-event-delete="${esc(event.id)}">Delete</button>` : ""}</div>` : ""}
       </article>`
         )
         .join("")
     : `<p class="muted">No upcoming events yet. Schedule one to get started.</p>`;
+  target.querySelectorAll("[data-event-edit]").forEach((button) => button.addEventListener("click", async () => {
+    try {
+      openEventModal("", await api(`/api/events/${encodeURIComponent(button.dataset.eventEdit)}`));
+    } catch (error) {
+      setStatus(`Could not load event: ${error.message}`);
+    }
+  }));
+  target.querySelectorAll("[data-event-delete]").forEach((button) => button.addEventListener("click", async () => {
+    if (!window.confirm("Delete this event? This cannot be undone.")) return;
+    button.disabled = true;
+    try {
+      await api(`/api/events/${encodeURIComponent(button.dataset.eventDelete)}`, { method: "DELETE" });
+      setStatus("Event deleted");
+      await refreshEvents();
+      refreshNotifications().catch((error) => console.warn("Could not refresh event notifications:", error.message));
+    } catch (error) {
+      button.disabled = false;
+      setStatus(`Could not delete event: ${error.message}`);
+    }
+  }));
 }
 
 async function renderBrandEvents(businessId) {
   const target = $("#brand-events-list");
   if (!target) return;
-  const scoped = upcomingEventsCache.filter((item) => item.business_id === businessId).slice(0, 8);
+  const scoped = upcomingEventsCache.filter((item) => (item.business_ids || [item.business_id]).includes(businessId)).slice(0, 8);
   if (!scoped.length) {
     target.innerHTML = `<p class="muted">No upcoming events for this brand.</p>`;
     return;
@@ -704,7 +725,7 @@ async function renderBrandEvents(businessId) {
     .map(
       (event) => `
       <article class="event-card">
-        <span class="event-date">${esc(formatEventDate(event.starts_at))}</span>
+        <span class="event-date">${esc(formatEventDate(event.starts_at))}${event.ends_at ? ` – ${esc(formatEventDate(event.ends_at))}` : ""}</span>
         <h3>${esc(event.title)}</h3>
         ${event.notes ? `<p>${esc(event.notes)}</p>` : ""}
       </article>`
@@ -720,6 +741,43 @@ async function refreshEvents() {
     await renderBrandEvents(activeBoard.id);
   }
 }
+
+async function openEventDetails(eventId) {
+  const event = await api(`/api/events/${encodeURIComponent(eventId)}`);
+  $("#event-details-title").textContent = event.title;
+  const range = event.ends_at
+    ? `${formatEventDate(event.starts_at)} – ${formatEventDate(event.ends_at)}`
+    : formatEventDate(event.starts_at);
+  $("#event-details-date").textContent = range;
+  $("#event-details-brands").textContent = (event.business_names || [event.business_name]).join(", ");
+  $("#event-details-type").textContent = (event.event_type || "event").replace(/_/g, " ");
+  $("#event-details-notes").textContent = event.notes || "";
+  $("#event-details-modal").classList.remove("hidden");
+}
+
+function closeNotificationPanel() {
+  $("#notification-panel")?.classList.add("hidden");
+  $("#notification-toggle")?.setAttribute("aria-expanded", "false");
+}
+
+async function openNotificationTarget(targetUrl) {
+  const url = String(targetUrl || "");
+  const taskId = url.match(/[?&]task=([^&]+)/)?.[1];
+  const eventId = url.match(/[?&]event=([^&]+)/)?.[1];
+  const announcementId = url.match(/[?&]announcement=([^&]+)/)?.[1];
+  closeNotificationPanel();
+  if (taskId) {
+    await window.TSLWorkspace.openTask(decodeURIComponent(taskId));
+  } else if (eventId) {
+    await openEventDetails(decodeURIComponent(eventId));
+  } else if (announcementId) {
+    await window.TSLWorkspace.openAnnouncement(decodeURIComponent(announcementId));
+  } else if (url.endsWith("#chat")) {
+    setRoute("chat");
+  }
+}
+
+window.openNotificationTarget = openNotificationTarget;
 
 async function refreshActivity() {
   const rows = await api("/api/activity");
@@ -1176,23 +1234,36 @@ function populateBrandSelects() {
   const options = businessesCache
     .map((business) => `<option value="${esc(business.id)}">${esc(business.name)}</option>`)
     .join("");
-  const eventSelect = $("#event-brand");
+  const eventSelect = $("#event-brands");
   const taskSelect = $("#quick-task-brand");
   if (eventSelect) eventSelect.innerHTML = options;
   if (taskSelect) taskSelect.innerHTML = options;
 }
 
-function openEventModal(defaultBusinessId = "") {
-  const select = $("#event-brand");
+function openEventModal(defaultBusinessId = "", eventData = null) {
   populateBrandSelects();
-  if (defaultBusinessId && select) {
-    select.value = defaultBusinessId;
+  const select = $("#event-brands");
+  const selectedIds = new Set(eventData?.business_ids || (defaultBusinessId ? [defaultBusinessId] : []));
+  if (select) {
+    [...select.options].forEach((option) => {
+      option.selected = selectedIds.has(option.value);
+    });
   }
+  const localDate = (value) => {
+    if (!value) return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  };
+  $("#event-form").dataset.eventId = eventData?.id || "";
+  $("#event-modal-title").textContent = eventData ? "Edit event" : "Schedule an event";
   $("#event-form-error").textContent = "";
-  $("#event-title").value = "";
-  $("#event-type").value = "event";
-  $("#event-notes").value = "";
-  $("#event-start").value = dateTimeLocalNowPlus(1);
+  $("#event-title").value = eventData?.title || "";
+  $("#event-type").value = eventData?.event_type || "event";
+  $("#event-notes").value = eventData?.notes || "";
+  $("#event-start").value = localDate(eventData?.starts_at) || dateTimeLocalNowPlus(1);
+  $("#event-end").value = localDate(eventData?.ends_at);
+  $("#event-save").textContent = eventData ? "Save changes" : "Schedule event";
   $("#event-modal").classList.remove("hidden");
 }
 
@@ -1341,6 +1412,54 @@ async function refreshGoogle() {
   }
 }
 
+async function loadGoogleSheetSettings() {
+  const status = $("#google-sheet-status");
+  try {
+    const settings = await api("/api/google/sheets/settings");
+    const input = $("#google-sheet-url");
+    if (input) input.value = settings.spreadsheet_url || "";
+    if (status) {
+      status.textContent = settings.last_synced_at
+        ? `Saved. Last synced: ${settings.last_synced_at}`
+        : "Save a public Google Sheet URL to begin.";
+      status.className = "muted google-status";
+    }
+  } catch (error) {
+    if (status) {
+      status.textContent = `Could not load Sheet settings: ${error.message}`;
+      status.className = "pull-never google-status";
+    }
+    console.warn("Could not load Google Sheet settings:", error);
+  }
+}
+
+function setGoogleSheetButtonsDisabled(disabled) {
+  ["#btn-google-sheet-save", "#btn-google-sheet-import"].forEach((selector) => {
+    const button = $(selector);
+    if (button) button.disabled = disabled;
+  });
+}
+
+function formatGoogleSheetImportResult(result) {
+  const parts = [
+    `Tasks: ${result.created_tasks} created, ${result.unchanged_tasks} unchanged, ${result.conflicting_tasks} conflicts`,
+    `events: ${result.created_events} created, ${result.unchanged_events} unchanged, ${result.conflicting_events} conflicts`,
+  ];
+  if (result.unmatched_brands.length) {
+    parts.push(`unmatched brands: ${result.unmatched_brands.join(", ")}`);
+  }
+  if (result.missing_departments.length) {
+    parts.push(`missing departments: ${result.missing_departments.join(", ")}`);
+  }
+  if (result.skipped_event_notes) {
+    const examples = result.event_note_samples?.length
+      ? ` Examples: ${result.event_note_samples.join("; ")}`
+      : "";
+    parts.push(`${result.skipped_event_notes} event note(s) skipped because they lack a valid timezone-qualified date.${examples}`);
+  }
+  return parts.join(". ");
+}
+
 let notificationAudioContext = null;
 
 function unlockNotificationAudio() {
@@ -1406,6 +1525,12 @@ async function refreshNotificationCenter() {
     navBadge.textContent = String(unreadCount);
     navBadge.classList.toggle("hidden", !unreadCount);
   }
+  const eventUnread = Number(data.unread_by_type?.event || 0) + Number(data.unread_by_type?.event_update || 0);
+  const eventBadge = $("#count-events");
+  if (eventBadge) {
+    eventBadge.textContent = String(eventUnread);
+    eventBadge.classList.toggle("hidden", !eventUnread);
+  }
   const list = $("#notification-list");
   if (!list) return data;
   list.innerHTML = items.length
@@ -1425,15 +1550,7 @@ async function refreshNotificationCenter() {
           method: "POST",
           body: "{}",
         });
-        const url = item.dataset.url || "";
-        const taskMatch = url.match(/[?&]task=([^&]+)/);
-        if (url.endsWith("#chat")) {
-          setRoute("chat");
-          $("#notification-panel")?.classList.add("hidden");
-        } else if (taskMatch) {
-          $("#notification-panel")?.classList.add("hidden");
-          await window.TSLWorkspace.openTask(decodeURIComponent(taskMatch[1]));
-        }
+        await openNotificationTarget(item.dataset.url);
       } catch (error) {
         setStatus(`Could not open notification: ${error.message}`);
       } finally {
@@ -1487,9 +1604,7 @@ function showDesktopNotification(item) {
     });
     alert.addEventListener("click", () => {
       window.focus();
-      const taskMatch = String(item.target_url || "").match(/[?&]task=([^&]+)/);
-      if (taskMatch) window.TSLWorkspace.openTask(decodeURIComponent(taskMatch[1]));
-      else if (String(item.target_url || "").endsWith("#chat")) setRoute("chat");
+      openNotificationTarget(item.target_url).catch((error) => setStatus(`Could not open notification: ${error.message}`));
       alert.close();
     }, { once: true });
   } catch (error) {
@@ -1613,6 +1728,8 @@ async function refreshSession() {
     if (preferredNameInput) preferredNameInput.value = user.preferred_name || "";
     const designationInput = $("#profile-designation-input");
     if (designationInput) designationInput.value = user.designation || "";
+    const timezoneInput = $("#profile-timezone-input");
+    if (timezoneInput) timezoneInput.value = user.timezone || "UTC";
     const profilePreview = $("#profile-photo-preview");
     const profileInitials = $("#profile-photo-initials");
     if (profilePreview) {
@@ -1664,9 +1781,14 @@ function attachGlobalHandlers() {
   });
   document.addEventListener("click", (event) => {
     if (!event.target.closest?.(".profile-wrap")) setProfileMenu(false);
+    if (!event.target.closest?.(".notification-wrap")) closeNotificationPanel();
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") setProfileMenu(false);
+    if (event.key === "Escape") {
+      setProfileMenu(false);
+      closeNotificationPanel();
+      $("#event-details-modal")?.classList.add("hidden");
+    }
   });
   $("#brand-search")?.addEventListener("input", renderBrandSurface);
 
@@ -1684,6 +1806,7 @@ function attachGlobalHandlers() {
           display_name: $("#profile-display-name-input").value,
           preferred_name: $("#profile-preferred-name-input").value,
           designation: $("#profile-designation-input").value,
+          timezone: $("#profile-timezone-input").value,
         }),
       });
       await refreshSession();
@@ -1891,29 +2014,40 @@ function attachGlobalHandlers() {
   $("#quick-schedule-event")?.addEventListener("click", () => openEventModal());
   $("#brand-schedule-event")?.addEventListener("click", () => openEventModal(activeBoard?.id || ""));
   $("#event-cancel")?.addEventListener("click", () => $("#event-modal").classList.add("hidden"));
+  $("#event-details-close")?.addEventListener("click", () => $("#event-details-modal").classList.add("hidden"));
 
   $("#event-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const save = $("#event-save");
     save.disabled = true;
+    const eventId = $("#event-form").dataset.eventId;
+    save.textContent = eventId ? "Saving…" : "Scheduling…";
     $("#event-form-error").textContent = "";
     try {
-      await api("/api/events", {
-        method: "POST",
+      const businessIds = [...$("#event-brands").selectedOptions].map((option) => option.value);
+      await api(eventId ? `/api/events/${encodeURIComponent(eventId)}` : "/api/events", {
+        method: eventId ? "PATCH" : "POST",
         body: JSON.stringify({
-          business_id: $("#event-brand").value,
+          business_id: businessIds[0],
+          business_ids: businessIds,
           title: $("#event-title").value.trim(),
           event_type: $("#event-type").value,
           starts_at: new Date($("#event-start").value).toISOString(),
+          ends_at: $("#event-end").value ? new Date($("#event-end").value).toISOString() : null,
           notes: $("#event-notes").value.trim(),
         }),
       });
+      setStatus(eventId ? "Event updated" : "Event scheduled");
       $("#event-modal").classList.add("hidden");
+      $("#event-form").dataset.eventId = "";
       await refreshEvents();
+      refreshNotifications().catch((error) => console.warn("Could not refresh event notifications:", error.message));
     } catch (error) {
       $("#event-form-error").textContent = error.message;
+      setStatus(`Could not ${eventId ? "update" : "schedule"} event: ${error.message}`);
     } finally {
       save.disabled = false;
+      save.textContent = eventId ? "Save changes" : "Schedule event";
     }
   });
 
@@ -1961,7 +2095,8 @@ function attachGlobalHandlers() {
 
   $("#notification-toggle")?.addEventListener("click", async () => {
     const panel = $("#notification-panel");
-    const isOpen = panel.classList.toggle("hidden") === false;
+    const isOpen = panel.classList.contains("hidden");
+    panel.classList.toggle("hidden", !isOpen);
     $("#notification-toggle").setAttribute("aria-expanded", String(isOpen));
     if (isOpen) {
       try {
@@ -2077,6 +2212,78 @@ function attachGlobalHandlers() {
     } finally {
       button.disabled = false;
       setStatus("");
+    }
+  });
+
+  $("#btn-google-sheet-save")?.addEventListener("click", async () => {
+    const status = $("#google-sheet-status");
+    const spreadsheetUrl = $("#google-sheet-url")?.value.trim();
+    if (!spreadsheetUrl) {
+      if (status) {
+        status.textContent = "Enter a public Google Sheet URL first.";
+        status.className = "pull-never google-status";
+      }
+      return;
+    }
+    setGoogleSheetButtonsDisabled(true);
+    if (status) {
+      status.textContent = "Saving Sheet URL…";
+      status.className = "muted google-status";
+    }
+    try {
+      const settings = await api("/api/google/sheets/settings", {
+        method: "PUT",
+        body: JSON.stringify({ spreadsheet_url: spreadsheetUrl }),
+      });
+      const input = $("#google-sheet-url");
+      if (input) input.value = settings.spreadsheet_url;
+      if (status) {
+        status.textContent = "Sheet URL saved.";
+        status.className = "pull-ok google-status";
+      }
+    } catch (error) {
+      if (status) {
+        status.textContent = `Could not save Sheet URL: ${error.message}`;
+        status.className = "pull-never google-status";
+      }
+    } finally {
+      setGoogleSheetButtonsDisabled(false);
+    }
+  });
+
+  $("#btn-google-sheet-import")?.addEventListener("click", async () => {
+    const status = $("#google-sheet-status");
+    const spreadsheetUrl = $("#google-sheet-url")?.value.trim();
+    if (!spreadsheetUrl) {
+      if (status) {
+        status.textContent = "Enter a public Google Sheet URL before syncing.";
+        status.className = "pull-never google-status";
+      }
+      return;
+    }
+    setGoogleSheetButtonsDisabled(true);
+    if (status) {
+      status.textContent = "Saving URL and importing structured milestones…";
+      status.className = "muted google-status";
+    }
+    try {
+      await api("/api/google/sheets/settings", {
+        method: "PUT",
+        body: JSON.stringify({ spreadsheet_url: spreadsheetUrl }),
+      });
+      const result = await api("/api/google/sheets/import", { method: "POST" });
+      if (status) {
+        status.textContent = formatGoogleSheetImportResult(result);
+        status.className = "pull-ok google-status";
+      }
+      await Promise.all([refreshTasks(), refreshEvents(), refreshBrief(), refreshActivity()]);
+    } catch (error) {
+      if (status) {
+        status.textContent = `Sheet import failed: ${error.message}`;
+        status.className = "pull-never google-status";
+      }
+    } finally {
+      setGoogleSheetButtonsDisabled(false);
     }
   });
 
@@ -2750,6 +2957,7 @@ async function applyRoute() {
   if (route.view === "home") window.TSLDashboard?.onRoute();
   if (route.view === "chat") initSlackView();
   else stopSlackPolling();
+  if (route.view === "integrations" && currentCanManage) await loadGoogleSheetSettings();
   window.TSLWorkspace?.onRoute(route);
   if (route.view === "brand" && route.businessId) {
     await openBoard(route.businessId);

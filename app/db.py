@@ -5,14 +5,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import re
 import shutil
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -297,6 +299,7 @@ def init_db() -> None:
                 preferred_name TEXT DEFAULT '',
                 designation TEXT DEFAULT '',
                 profile_photo_url TEXT DEFAULT '',
+                timezone TEXT DEFAULT 'UTC',
                 role TEXT DEFAULT 'operator',
                 status TEXT DEFAULT 'active',
                 created_at TEXT NOT NULL,
@@ -781,6 +784,8 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     for column in ("preferred_name", "designation", "profile_photo_url"):
         if column not in user_cols:
             conn.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT DEFAULT ''")
+    if "timezone" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN timezone TEXT DEFAULT 'UTC'")
 
     business_cols = {
         row[1] for row in conn.execute("PRAGMA table_info(businesses)").fetchall()
@@ -857,9 +862,34 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             event_type TEXT NOT NULL DEFAULT 'event',
             starts_at TEXT NOT NULL,
             notes TEXT DEFAULT '',
+            source_ref TEXT NOT NULL DEFAULT '',
             created_by TEXT REFERENCES users(id),
             created_at TEXT NOT NULL
         )
+        """
+    )
+    event_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(workspace_events)").fetchall()
+    }
+    if "ends_at" not in event_cols:
+        conn.execute("ALTER TABLE workspace_events ADD COLUMN ends_at TEXT")
+    if "source_ref" not in event_cols:
+        conn.execute(
+            "ALTER TABLE workspace_events ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''"
+        )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS workspace_event_brands (
+            event_id TEXT NOT NULL REFERENCES workspace_events(id) ON DELETE CASCADE,
+            business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+            PRIMARY KEY (event_id, business_id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO workspace_event_brands (event_id, business_id)
+        SELECT id, business_id FROM workspace_events
         """
     )
     conn.execute(
@@ -869,6 +899,54 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_workspace_events_business_start "
         "ON workspace_events (business_id, starts_at)"
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_google_sheet_event_source
+        ON workspace_events(source_ref)
+        WHERE source_ref != ''
+        """
+    )
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS task_reminder_settings (
+            setting_id INTEGER PRIMARY KEY CHECK (setting_id = 1),
+            interval_minutes INTEGER NOT NULL DEFAULT 60
+                CHECK (interval_minutes BETWEEN 5 AND 1440),
+            updated_by TEXT REFERENCES users(id),
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS task_reminder_history (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            assignment_at TEXT NOT NULL,
+            interval_minutes INTEGER NOT NULL,
+            interval_index INTEGER NOT NULL,
+            reminded_at TEXT NOT NULL,
+            UNIQUE (task_id, user_id, assignment_at, interval_minutes, interval_index)
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_reminder_history_task_user
+            ON task_reminder_history(task_id, user_id, reminded_at);
+        CREATE TABLE IF NOT EXISTS google_sheet_sync_settings (
+            setting_id INTEGER PRIMARY KEY CHECK (setting_id = 1),
+            spreadsheet_id TEXT NOT NULL,
+            updated_by TEXT REFERENCES users(id),
+            updated_at TEXT NOT NULL,
+            last_synced_at TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_google_sheet_task_source
+            ON tasks(source_ref)
+            WHERE source = 'google_sheet' AND source_ref != '';
+        """
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO task_reminder_settings
+            (setting_id, interval_minutes, updated_at)
+        VALUES (1, 60, ?)
+        """,
+        (_now(),),
     )
 
     conn.execute(
@@ -1043,6 +1121,7 @@ def create_user(
 def update_user(user_id: str, **fields: Any) -> Optional[dict[str, Any]]:
     allowed = {
         "display_name", "preferred_name", "designation", "profile_photo_url",
+        "timezone",
         "role", "status", "password_hash",
     }
     updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
@@ -1617,18 +1696,143 @@ def create_workspace_event(
     starts_at: str,
     notes: str = "",
     created_by: Optional[str] = None,
+    business_ids: Optional[list[str]] = None,
+    ends_at: Optional[str] = None,
 ) -> dict[str, Any]:
     event_id = _uid()
+    businesses = list(dict.fromkeys(business_ids or [business_id]))
+    if not businesses:
+        raise ValueError("An event must have at least one participating brand.")
+    now = _now()
     with connect() as conn:
         conn.execute(
             """
             INSERT INTO workspace_events
-                (id, business_id, title, event_type, starts_at, notes, created_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (id, business_id, title, event_type, starts_at, ends_at, notes, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (event_id, business_id, title, event_type, starts_at, notes, created_by, _now()),
+            (
+                event_id, businesses[0], title, event_type, starts_at, ends_at,
+                notes, created_by, now,
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO workspace_event_brands (event_id, business_id) VALUES (?, ?)",
+            [(event_id, item) for item in businesses],
+        )
+        _notify_event_recipients(
+            conn,
+            event_id=event_id,
+            title=title,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            actor_id=created_by,
+            now=now,
+            update=False,
         )
     return get_workspace_event(event_id) or {}
+
+
+def update_workspace_event(
+    event_id: str,
+    *,
+    business_ids: list[str],
+    title: str,
+    event_type: str,
+    starts_at: str,
+    ends_at: Optional[str],
+    notes: str,
+    updated_by: Optional[str],
+) -> Optional[dict[str, Any]]:
+    businesses = list(dict.fromkeys(business_ids))
+    if not businesses:
+        raise ValueError("An event must have at least one participating brand.")
+    now = _now()
+    with connect() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM workspace_events WHERE id = ?", (event_id,)
+        ).fetchone():
+            return None
+        conn.execute(
+            """
+            UPDATE workspace_events
+            SET business_id = ?, title = ?, event_type = ?, starts_at = ?,
+                ends_at = ?, notes = ?
+            WHERE id = ?
+            """,
+            (
+                businesses[0], title, event_type, starts_at, ends_at, notes, event_id,
+            ),
+        )
+        conn.execute(
+            "DELETE FROM workspace_event_brands WHERE event_id = ?", (event_id,)
+        )
+        conn.executemany(
+            "INSERT INTO workspace_event_brands (event_id, business_id) VALUES (?, ?)",
+            [(event_id, item) for item in businesses],
+        )
+        _notify_event_recipients(
+            conn,
+            event_id=event_id,
+            title=title,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            actor_id=updated_by,
+            now=now,
+            update=True,
+        )
+    return get_workspace_event(event_id)
+
+
+def _notify_event_recipients(
+    conn: sqlite3.Connection,
+    *,
+    event_id: str,
+    title: str,
+    starts_at: str,
+    ends_at: Optional[str],
+    actor_id: Optional[str],
+    now: str,
+    update: bool,
+) -> None:
+    event_label = "Event updated" if update else "New event"
+    source_id = f"{event_id}:update:{_uid()}" if update else event_id
+    date_text = f"{starts_at}" if not ends_at else f"{starts_at} – {ends_at}"
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO notifications
+            (id, recipient_user_id, actor_user_id, notification_type, source_id,
+             title, body, target_url, created_at)
+        SELECT lower(hex(randomblob(6))), id, ?, ?, ?, ?, ?, ?, ?
+        FROM users WHERE status = 'active'
+        """,
+        (
+            actor_id,
+            "event_update" if update else "event",
+            source_id,
+            f"{event_label}: {title}",
+            date_text,
+            f"/?event={event_id}",
+            now,
+        ),
+    )
+
+
+def delete_workspace_event(event_id: str) -> bool:
+    with connect() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM workspace_events WHERE id = ?", (event_id,)
+        ).fetchone():
+            return False
+        conn.execute(
+            """
+            DELETE FROM notifications
+            WHERE source_id = ? OR source_id LIKE ?
+            """,
+            (event_id, f"{event_id}:update:%"),
+        )
+        conn.execute("DELETE FROM workspace_events WHERE id = ?", (event_id,))
+    return True
 
 
 def get_workspace_event(event_id: str) -> Optional[dict[str, Any]]:
@@ -1642,7 +1846,93 @@ def get_workspace_event(event_id: str) -> Optional[dict[str, Any]]:
             """,
             (event_id,),
         ).fetchone()
-    return row_to_dict(row)
+        if not row:
+            return None
+        result = dict(row)
+        related = conn.execute(
+            """
+            SELECT eb.business_id, b.name
+            FROM workspace_event_brands eb
+            JOIN businesses b ON b.id = eb.business_id
+            WHERE eb.event_id = ?
+            ORDER BY b.name
+            """,
+            (event_id,),
+        ).fetchall()
+    if not related:
+        result["business_ids"] = [result["business_id"]]
+        result["business_names"] = [result["business_name"]]
+    else:
+        result["business_ids"] = [item["business_id"] for item in related]
+        result["business_names"] = [item["name"] for item in related]
+    return result
+
+
+def import_google_sheet_event(
+    *,
+    source_ref: str,
+    title: str,
+    event_type: str,
+    starts_at: str,
+    business_ids: list[str],
+    notes: str,
+) -> tuple[str, str]:
+    brands = list(dict.fromkeys(business_ids))
+    if not brands:
+        raise ValueError("An imported event must have at least one participating brand.")
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT * FROM workspace_events WHERE source_ref = ?",
+            (source_ref,),
+        ).fetchone()
+        if existing:
+            current_brands = [
+                row["business_id"]
+                for row in conn.execute(
+                    "SELECT business_id FROM workspace_event_brands WHERE event_id = ?",
+                    (existing["id"],),
+                ).fetchall()
+            ]
+            same = (
+                existing["title"] == title
+                and existing["event_type"] == event_type
+                and existing["starts_at"] == starts_at
+                and existing["notes"] == notes
+                and set(current_brands) == set(brands)
+            )
+            return ("unchanged" if same else "conflict", existing["id"])
+
+        event_id = _uid()
+        now = _now()
+        inserted = conn.execute(
+            """
+            INSERT OR IGNORE INTO workspace_events
+                (id, business_id, title, event_type, starts_at, ends_at, notes,
+                 source_ref, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)
+            """,
+            (
+                event_id,
+                brands[0],
+                title,
+                event_type,
+                starts_at,
+                notes,
+                source_ref,
+                now,
+            ),
+        )
+        if not inserted.rowcount:
+            existing = conn.execute(
+                "SELECT id FROM workspace_events WHERE source_ref = ?",
+                (source_ref,),
+            ).fetchone()
+            return ("conflict", existing["id"]) if existing else ("conflict", "")
+        conn.executemany(
+            "INSERT INTO workspace_event_brands (event_id, business_id) VALUES (?, ?)",
+            [(event_id, business_id) for business_id in brands],
+        )
+    return "created", event_id
 
 
 def list_workspace_events(
@@ -1655,15 +1945,20 @@ def list_workspace_events(
     clauses: list[str] = []
     params: list[Any] = []
     if business_id:
-        clauses.append("e.business_id = ?")
+        clauses.append(
+            "EXISTS (SELECT 1 FROM workspace_event_brands eb WHERE eb.event_id = e.id AND eb.business_id = ?)"
+        )
         params.append(business_id)
     if business_ids is not None:
         if not business_ids:
             return []
-        clauses.append(f"e.business_id IN ({','.join('?' * len(business_ids))})")
+        clauses.append(
+            "EXISTS (SELECT 1 FROM workspace_event_brands eb "
+            f"WHERE eb.event_id = e.id AND eb.business_id IN ({','.join('?' * len(business_ids))}))"
+        )
         params.extend(business_ids)
     if from_time:
-        clauses.append("e.starts_at >= ?")
+        clauses.append("COALESCE(e.ends_at, e.starts_at) >= ?")
         params.append(from_time)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     params.append(limit)
@@ -1679,7 +1974,33 @@ def list_workspace_events(
             """,
             params,
         ).fetchall()
-    return [dict(row) for row in rows]
+        result = [dict(row) for row in rows]
+        if result:
+            ids = [row["id"] for row in result]
+            brand_rows = conn.execute(
+                f"""
+                SELECT eb.event_id, eb.business_id, b.name
+                FROM workspace_event_brands eb
+                JOIN businesses b ON b.id = eb.business_id
+                WHERE eb.event_id IN ({','.join('?' * len(ids))})
+                ORDER BY b.name
+                """,
+                ids,
+            ).fetchall()
+        else:
+            brand_rows = []
+    brands_by_event: dict[str, list[dict[str, str]]] = {}
+    for brand in brand_rows:
+        brands_by_event.setdefault(brand["event_id"], []).append(
+            {"id": brand["business_id"], "name": brand["name"]}
+        )
+    for event in result:
+        brands = brands_by_event.get(event["id"], [])
+        if not brands:
+            brands = [{"id": event["business_id"], "name": event["business_name"]}]
+        event["business_ids"] = [brand["id"] for brand in brands]
+        event["business_names"] = [brand["name"] for brand in brands]
+    return result
 
 
 def list_recent_activity(
@@ -2219,6 +2540,7 @@ def list_tasks(
     open_only: bool = False,
     limit: int = 200,
     *,
+    business_ids: Optional[list[str]] = None,
     department_id: Optional[str] = None,
     assignee_id: Optional[str] = None,
     priority: Optional[str] = None,
@@ -2251,6 +2573,13 @@ def list_tasks(
     if business_id:
         clauses.append("t.business_id = ?")
         params.append(business_id)
+    if business_ids is not None:
+        if not business_ids:
+            return []
+        clauses.append(
+            f"t.business_id IN ({','.join('?' * len(business_ids))})"
+        )
+        params.extend(business_ids)
     if status:
         clause, values = _status_clause(status)
         clauses.append(clause)
@@ -2451,6 +2780,280 @@ def set_task_assignees(
                 "UPDATE tasks SET owner = ?, updated_at = ? WHERE id = ?", (owner, now, task_id)
             )
     return added, removed
+
+
+def task_reminder_interval_minutes() -> int:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT interval_minutes FROM task_reminder_settings WHERE setting_id = 1"
+        ).fetchone()
+    return int(row["interval_minutes"]) if row else 60
+
+
+def set_task_reminder_interval_minutes(interval_minutes: int, updated_by: str) -> int:
+    if not 5 <= interval_minutes <= 1440:
+        raise ValueError("Reminder interval must be between 5 and 1440 minutes.")
+    now = _now()
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO task_reminder_settings
+                (setting_id, interval_minutes, updated_by, updated_at)
+            VALUES (1, ?, ?, ?)
+            ON CONFLICT(setting_id) DO UPDATE SET
+                interval_minutes = excluded.interval_minutes,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
+            """,
+            (interval_minutes, updated_by, now),
+        )
+    return interval_minutes
+
+
+def google_sheet_sync_settings() -> dict[str, Optional[str]]:
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT spreadsheet_id, last_synced_at
+            FROM google_sheet_sync_settings
+            WHERE setting_id = 1
+            """
+        ).fetchone()
+    return (
+        {"spreadsheet_id": row["spreadsheet_id"], "last_synced_at": row["last_synced_at"]}
+        if row
+        else {"spreadsheet_id": "", "last_synced_at": None}
+    )
+
+
+def set_google_sheet_sync_settings(spreadsheet_id: str, updated_by: str) -> None:
+    now = _now()
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO google_sheet_sync_settings
+                (setting_id, spreadsheet_id, updated_by, updated_at, last_synced_at)
+            VALUES (1, ?, ?, ?, NULL)
+            ON CONFLICT(setting_id) DO UPDATE SET
+                spreadsheet_id = excluded.spreadsheet_id,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at,
+                last_synced_at = NULL
+            """,
+            (spreadsheet_id, updated_by, now),
+        )
+
+
+def record_google_sheet_sync() -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE google_sheet_sync_settings
+            SET last_synced_at = ?
+            WHERE setting_id = 1
+            """,
+            (_now(),),
+        )
+
+
+def import_google_sheet_task(
+    *,
+    source_ref: str,
+    business_id: str,
+    title: str,
+    deadline: str,
+    department_id: Optional[str],
+    notes: str,
+    actor_user_id: str,
+) -> tuple[str, str]:
+    now = _now()
+    with connect() as conn:
+        existing = conn.execute(
+            """
+            SELECT id, business_id, title, deadline, department_id, notes
+            FROM tasks
+            WHERE source = 'google_sheet' AND source_ref = ?
+            """,
+            (source_ref,),
+        ).fetchone()
+        if existing:
+            same = (
+                existing["business_id"] == business_id
+                and existing["title"] == title
+                and existing["deadline"] == deadline
+                and existing["department_id"] == department_id
+                and existing["notes"] == notes
+            )
+            return ("unchanged" if same else "conflict", existing["id"])
+
+        task_id = _uid()
+        inserted = conn.execute(
+            """
+            INSERT OR IGNORE INTO tasks (
+                id, business_id, title, category, owner, priority, deadline, status,
+                next_follow_up, waiting_on, notes, source, source_ref, created_at,
+                updated_at, department_id, created_by, checklist_json, links_json
+            ) VALUES (?, ?, ?, 'other', 'me', 'P2', ?, 'open', NULL, '', ?,
+                      'google_sheet', ?, ?, ?, ?, ?, '[]', '[]')
+            """,
+            (
+                task_id,
+                business_id,
+                title,
+                deadline,
+                notes,
+                source_ref,
+                now,
+                now,
+                department_id,
+                actor_user_id,
+            ),
+        )
+        if not inserted.rowcount:
+            existing = conn.execute(
+                """
+                SELECT id, business_id, title, deadline, department_id, notes
+                FROM tasks
+                WHERE source = 'google_sheet' AND source_ref = ?
+                """,
+                (source_ref,),
+            ).fetchone()
+            return ("conflict", existing["id"]) if existing else ("conflict", "")
+        conn.execute(
+            """
+            INSERT INTO task_events
+                (id, task_id, actor_user_id, event_type, comment, created_at)
+            VALUES (?, ?, ?, 'imported', 'Imported from Google Sheets Master Plan 26', ?)
+            """,
+            (_uid(), task_id, actor_user_id, now),
+        )
+    return "created", task_id
+
+
+def _reminder_datetime(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _reminder_duration(hours: int) -> str:
+    days, remaining_hours = divmod(hours, 24)
+    parts = []
+    if days:
+        parts.append(f"{days} day{'s' if days != 1 else ''}")
+    if remaining_hours:
+        parts.append(f"{remaining_hours} hour{'s' if remaining_hours != 1 else ''}")
+    return " and ".join(parts) or "less than 1 hour"
+
+
+def _format_reminder_deadline(deadline: Optional[str], timezone_name: Optional[str]) -> str:
+    if not deadline:
+        return "not set"
+    try:
+        zone = ZoneInfo(timezone_name or "UTC")
+    except (TypeError, ZoneInfoNotFoundError):
+        logging.getLogger(__name__).warning(
+            "Invalid user timezone for task reminder; using UTC timezone=%r",
+            timezone_name,
+        )
+        zone = timezone.utc
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", deadline):
+            return date.fromisoformat(deadline).strftime("%b %d, %Y")
+        localized = _reminder_datetime(deadline).astimezone(zone)
+    except (TypeError, ValueError):
+        logging.getLogger(__name__).warning(
+            "Invalid task deadline while formatting reminder"
+        )
+        return "unavailable"
+    return localized.strftime("%b %d, %Y %I:%M %p %Z")
+
+
+def _task_deadline_reminder(deadline: Optional[str], now: datetime) -> str:
+    if not deadline:
+        return "No deadline set"
+    seconds = (_reminder_datetime(deadline) - now).total_seconds()
+    if seconds >= 0:
+        hours = int(seconds // 3600)
+        if hours == 0:
+            return "Due in less than 1 hour"
+        return f"{_reminder_duration(hours)} left"
+    hours_overdue = max(1, int(abs(seconds) // 3600))
+    return f"Overdue by {_reminder_duration(hours_overdue)}"
+
+
+def process_task_reminders(now: Optional[datetime] = None) -> int:
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    current = current.astimezone(timezone.utc)
+    now_text = current.isoformat(timespec="seconds")
+    interval_minutes = task_reminder_interval_minutes()
+    interval_seconds = interval_minutes * 60
+    reminder_count = 0
+
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT t.id, t.title, t.deadline, t.status, t.department_id,
+                   t.business_id, b.name AS business_name, d.name AS department_name,
+                   a.user_id, a.assigned_at, u.timezone AS timezone_name
+            FROM tasks t
+            JOIN task_assignees a ON a.task_id = t.id
+            JOIN users u ON u.id = a.user_id AND u.status = 'active'
+            JOIN businesses b ON b.id = t.business_id
+            LEFT JOIN departments d ON d.id = t.department_id
+            WHERE t.status NOT IN ('done', 'cancelled', 'archived')
+            """
+        ).fetchall()
+        for row in rows:
+            try:
+                assigned_at = _reminder_datetime(row["assigned_at"])
+            except (TypeError, ValueError):
+                logging.getLogger(__name__).warning(
+                    "Skipping task reminder with invalid assignment timestamp task_id=%s",
+                    row["id"],
+                )
+                continue
+            elapsed = (current - assigned_at).total_seconds()
+            interval_index = int(elapsed // interval_seconds)
+            if interval_index < 1:
+                continue
+            history_id = _uid()
+            inserted = conn.execute(
+                """
+                INSERT OR IGNORE INTO task_reminder_history
+                    (id, task_id, user_id, assignment_at, interval_minutes,
+                     interval_index, reminded_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    history_id, row["id"], row["user_id"], row["assigned_at"],
+                    interval_minutes, interval_index, now_text,
+                ),
+            )
+            if not inserted.rowcount:
+                continue
+            due_text = _task_deadline_reminder(row["deadline"], current)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO notifications
+                    (id, recipient_user_id, notification_type, source_id, title,
+                     body, target_url, created_at, task_id, department_id, department_name)
+                VALUES (?, ?, 'task_reminder', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _uid(), row["user_id"], history_id,
+                    f"Task reminder: {row['title']}",
+                    f"{due_text} · {row['business_name']} · Deadline: "
+                    f"{_format_reminder_deadline(row['deadline'], row['timezone_name'])}",
+                    f"/?task={row['id']}", now_text, row["id"], row["department_id"],
+                    row["department_name"] or "",
+                ),
+            )
+            reminder_count += 1
+    return reminder_count
 
 
 def mark_task_read(user_id: str, task_id: str) -> None:
@@ -2928,7 +3531,8 @@ def notify_user(
 ) -> bool:
     if event_type not in (
         "approval", "admin", "priority", "acknowledgement",
-        "task_update", "deadline", "announcement",
+        "task_update", "deadline", "announcement", "event", "event_update",
+        "task_reminder",
     ):
         raise ValueError("Unsupported user notification type")
     with connect() as conn:
@@ -3217,8 +3821,162 @@ def get_announcement(announcement_id: str) -> Optional[dict[str, Any]]:
                 (announcement_id,),
             )
         ]
+        result["user_ids"] = [
+            r["user_id"] for r in conn.execute(
+                "SELECT user_id FROM announcement_users WHERE announcement_id = ?",
+                (announcement_id,),
+            )
+        ]
         result["recipient_stats"] = announcement_recipient_stats(announcement_id)
     return result
+
+
+def update_announcement(
+    announcement_id: str,
+    *,
+    title: str,
+    content: str = "",
+    importance: str = "normal",
+    audience: str = "all",
+    department_ids: Optional[list[str]] = None,
+    user_ids: Optional[list[str]] = None,
+    attachment_url: str = "",
+    publish_at: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    pinned: bool = False,
+    updated_by: str,
+) -> Optional[dict[str, Any]]:
+    now = _now()
+    publish_at = publish_at or now
+    department_ids = list(dict.fromkeys(department_ids or []))
+    user_ids = list(dict.fromkeys(user_ids or []))
+
+    with connect() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM announcements WHERE id = ?", (announcement_id,)
+        ).fetchone():
+            return None
+
+        conn.execute(
+            """
+            UPDATE announcements
+            SET title = ?, content = ?, importance = ?, audience = ?, pinned = ?,
+                attachment_url = ?, publish_at = ?, expires_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                title, content, importance, audience, 1 if pinned else 0,
+                attachment_url, publish_at, expires_at, now, announcement_id,
+            ),
+        )
+        conn.execute(
+            "DELETE FROM announcement_departments WHERE announcement_id = ?",
+            (announcement_id,),
+        )
+        for department_id in department_ids:
+            conn.execute(
+                "INSERT OR IGNORE INTO announcement_departments (announcement_id, department_id) VALUES (?, ?)",
+                (announcement_id, department_id),
+            )
+
+        if audience == "departments":
+            if department_ids:
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT dm.user_id FROM department_members dm
+                    JOIN users u ON u.id = dm.user_id
+                    WHERE dm.department_id IN ({','.join('?' * len(department_ids))})
+                      AND u.status = 'active'
+                    """,
+                    department_ids,
+                ).fetchall()
+                targeted = {row["user_id"] for row in rows}
+            else:
+                targeted = set()
+        elif audience == "users":
+            targeted = set(user_ids)
+        else:
+            rows = conn.execute(
+                "SELECT id FROM users WHERE status = 'active'"
+            ).fetchall()
+            targeted = {row["id"] for row in rows}
+
+        current_rows = conn.execute(
+            "SELECT user_id FROM announcement_users WHERE announcement_id = ?",
+            (announcement_id,),
+        ).fetchall()
+        current = {row["user_id"] for row in current_rows}
+        removed = current - targeted
+        if removed:
+            conn.execute(
+                f"""
+                DELETE FROM announcement_users
+                WHERE announcement_id = ?
+                  AND user_id IN ({','.join('?' * len(removed))})
+                """,
+                [announcement_id, *removed],
+            )
+            conn.execute(
+                f"""
+                DELETE FROM notifications
+                WHERE notification_type = 'announcement' AND source_id = ?
+                  AND recipient_user_id IN ({','.join('?' * len(removed))})
+                """,
+                [announcement_id, *removed],
+            )
+
+        for user_id in targeted:
+            if user_id not in current:
+                conn.execute(
+                    """
+                    INSERT INTO announcement_users
+                        (announcement_id, user_id, received_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (announcement_id, user_id, now),
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO notifications
+                        (id, recipient_user_id, actor_user_id, notification_type,
+                         source_id, title, body, target_url, created_at)
+                    VALUES (?, ?, ?, 'announcement', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        _uid(), user_id, updated_by, announcement_id,
+                        f"Announcement: {title}", content[:500],
+                        f"/?announcement={announcement_id}", now,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE notifications
+                    SET title = ?, body = ?, target_url = ?
+                    WHERE recipient_user_id = ? AND notification_type = 'announcement'
+                      AND source_id = ?
+                    """,
+                    (
+                        f"Announcement: {title}", content[:500],
+                        f"/?announcement={announcement_id}", user_id, announcement_id,
+                    ),
+                )
+
+    return get_announcement(announcement_id)
+
+
+def delete_announcement(announcement_id: str) -> bool:
+    with connect() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM announcements WHERE id = ?", (announcement_id,)
+        ).fetchone():
+            return False
+        conn.execute(
+            "DELETE FROM notifications WHERE notification_type = 'announcement' AND source_id = ?",
+            (announcement_id,),
+        )
+        conn.execute("DELETE FROM announcements WHERE id = ?", (announcement_id,))
+    return True
 
 
 def list_announcements(viewer: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3324,7 +4082,8 @@ def list_notifications(
     clauses = [
         "n.recipient_user_id = ?",
         "n.notification_type IN ('assignment', 'review', 'comment', 'mention', 'approval', 'admin', 'slack', "
-        "'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement')",
+        "'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement', "
+        "'event', 'event_update', 'task_reminder')",
     ]
     params: list[Any] = [user_id]
     if unread_only or read_filter == "unread":
@@ -3373,13 +4132,33 @@ def count_unread_notifications(user_id: str) -> int:
             WHERE recipient_user_id = ?
               AND notification_type IN (
                   'assignment', 'review', 'comment', 'mention', 'approval', 'admin', 'slack',
-                  'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement'
+                  'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement',
+                  'event', 'event_update', 'task_reminder'
               )
               AND read_at IS NULL
             """,
             (user_id,),
         ).fetchone()
     return int(row["total"] if row else 0)
+
+
+def count_unread_notifications_by_type(user_id: str) -> dict[str, int]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT notification_type, COUNT(*) AS total
+            FROM notifications
+            WHERE recipient_user_id = ? AND read_at IS NULL
+              AND notification_type IN (
+                  'assignment', 'review', 'comment', 'mention', 'approval', 'admin', 'slack',
+                  'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement',
+                  'event', 'event_update', 'task_reminder'
+              )
+            GROUP BY notification_type
+            """,
+            (user_id,),
+        ).fetchall()
+    return {row["notification_type"]: int(row["total"]) for row in rows}
 
 
 def get_notification(notification_id: str, user_id: str) -> Optional[dict[str, Any]]:
@@ -3768,6 +4547,9 @@ def reports_overview(
     *,
     viewer: Optional[dict[str, Any]] = None,
     department_id: Optional[str] = None,
+    business_ids: Optional[list[str]] = None,
+    due_from: Optional[str] = None,
+    due_to: Optional[str] = None,
     user_id: Optional[str] = None,
     status: Optional[str] = None,
     priority: Optional[str] = None,
@@ -3781,12 +4563,15 @@ def reports_overview(
     elif not is_sa:
         user_id = viewer["id"]
     tasks = list_tasks(
+        business_ids=business_ids,
         department_id=department_id,
         assignee_id=user_id,
         status=status,
         priority=priority,
         viewer=viewer,
         window=(start, end),
+        due_from=due_from,
+        due_to=due_to,
         limit=5000,
     )
     if completion == "completed":
@@ -3811,7 +4596,8 @@ def reports_overview(
     visible_ids = {t["id"] for t in tasks}
     entries = [
         e for e in time["entries"]
-        if is_sa or (viewer and (e["user_id"] == viewer["id"] or e["task_id"] in visible_ids))
+        if (business_ids is None or e["task_id"] in visible_ids)
+        and (is_sa or (viewer and (e["user_id"] == viewer["id"] or e["task_id"] in visible_ids)))
     ]
 
     by_dept: dict[str, dict[str, Any]] = {}

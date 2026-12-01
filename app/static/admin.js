@@ -25,6 +25,7 @@ const TITLES = {
   work: ["Tracking", "Open work"],
   approvals: ["Queue", "Approvals"],
   google: ["Integrations", "Google sync"],
+  settings: ["Workspace", "Settings"],
 };
 
 let overview = null;
@@ -294,7 +295,49 @@ async function refresh() {
 }
 
 document.querySelectorAll(".nav-item").forEach((btn) => {
-  btn.addEventListener("click", () => setView(btn.dataset.view));
+  btn.addEventListener("click", () => {
+    setView(btn.dataset.view);
+    if (btn.dataset.view === "settings") loadTaskReminderSettings();
+  });
+});
+
+async function loadTaskReminderSettings() {
+  const message = $("#task-reminder-msg");
+  message.className = "form-msg";
+  message.textContent = "Loading…";
+  try {
+    const settings = await api("/api/admin/task-reminder-settings");
+    $("#task-reminder-interval").value = settings.interval_minutes;
+    message.textContent = "";
+  } catch (error) {
+    message.textContent = error.message;
+    message.classList.add("err");
+  }
+}
+
+$("#task-reminder-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const save = $("#task-reminder-save");
+  const message = $("#task-reminder-msg");
+  save.disabled = true;
+  save.textContent = "Saving…";
+  message.className = "form-msg";
+  message.textContent = "";
+  try {
+    const result = await api("/api/admin/task-reminder-settings", {
+      method: "PUT",
+      body: JSON.stringify({ interval_minutes: Number($("#task-reminder-interval").value) }),
+    });
+    $("#task-reminder-interval").value = result.interval_minutes;
+    message.textContent = "Reminder settings saved.";
+    message.classList.add("ok");
+  } catch (error) {
+    message.textContent = error.message;
+    message.classList.add("err");
+  } finally {
+    save.disabled = false;
+    save.textContent = "Save reminder settings";
+  }
 });
 
 document.querySelectorAll(".pw-toggle").forEach((btn) => {
@@ -364,6 +407,7 @@ $("#admin-logout").addEventListener("click", async () => {
   await refresh();
   const hash = (location.hash || "#overview").replace("#", "");
   setView(TITLES[hash] ? hash : "overview");
+  if (hash === "settings") await loadTaskReminderSettings();
 })().catch((e) => {
   const msg = $("#create-msg");
   if (msg) {
