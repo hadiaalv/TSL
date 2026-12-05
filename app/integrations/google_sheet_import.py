@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, time
 from io import BytesIO
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -16,6 +16,8 @@ from openpyxl.utils.exceptions import InvalidFileException
 
 _MAX_WORKBOOK_BYTES = 20 * 1024 * 1024
 _MASTER_PLAN_TAB = "Master Plan 26"
+_SOCIAL_MEDIA_PLAN_TAB = "Social Media Managment-||"
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _TASK_COLUMNS = (
     (
         "Due Date For Planning",
@@ -88,11 +90,244 @@ def _spreadsheet_date(value: object) -> Optional[str]:
             try:
                 return date.fromisoformat(text).isoformat()
             except ValueError:
+                for pattern in ("%d %B %Y", "%d %b %Y"):
+                    try:
+                        return datetime.strptime(text, pattern).date().isoformat()
+                    except ValueError:
+                        continue
+                today = date.today()
+                candidates = []
+                for year in (today.year - 1, today.year, today.year + 1):
+                    for pattern in ("%d %B %Y", "%d %b %Y"):
+                        try:
+                            candidates.append(
+                                datetime.strptime(f"{text} {year}", pattern).date()
+                            )
+                        except ValueError:
+                            continue
+                if candidates:
+                    return min(
+                        candidates,
+                        key=lambda candidate: (
+                            abs((candidate - today).days),
+                            candidate < today,
+                        ),
+                    ).isoformat()
                 return None
     return None
 
 
-def parse_master_plan(content: bytes) -> dict[str, list[dict[str, object]]]:
+def _spreadsheet_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, time):
+        return value.strftime("%I:%M %p").lstrip("0")
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value).strip()
+
+
+def _looks_like_posting_time(value: str) -> bool:
+    text = value.strip().casefold()
+    return (
+        not text
+        or text in {"--", "none"}
+        or ":" in text
+        or " am" in f" {text}"
+        or " pm" in f" {text}"
+    )
+
+
+def parse_social_media_posting_plan(content: bytes) -> dict[str, object]:
+    if not content:
+        raise ValueError("The spreadsheet export is empty.")
+    try:
+        workbook = load_workbook(BytesIO(content), read_only=True, data_only=True)
+    except (BadZipFile, InvalidFileException, OSError) as exc:
+        raise ValueError("Google Sheets did not return a readable XLSX workbook.") from exc
+
+    try:
+        if _SOCIAL_MEDIA_PLAN_TAB not in workbook.sheetnames:
+            return {"available": False, "plans": [], "rules": ""}
+
+        rows = list(workbook[_SOCIAL_MEDIA_PLAN_TAB].iter_rows(values_only=True))
+        active_header_index = next(
+            (
+                index
+                for index, row in enumerate(rows)
+                if row and _spreadsheet_text(row[0]).casefold() == "days"
+            ),
+            None,
+        )
+        if active_header_index is None:
+            raise ValueError(
+                f'The "{_SOCIAL_MEDIA_PLAN_TAB}" tab has no active-brand Days header.'
+            )
+
+        closed_section_index = next(
+            (
+                index
+                for index, row in enumerate(rows)
+                if any(_spreadsheet_text(value).casefold() == "closed brands" for value in row)
+            ),
+            len(rows),
+        )
+        plans: list[dict[str, object]] = []
+        active_header = rows[active_header_index]
+        active_columns = [
+            (index, _spreadsheet_text(value))
+            for index, value in enumerate(active_header[1:], start=1)
+            if _spreadsheet_text(value)
+        ]
+        active_times = {name: {} for _, name in active_columns}
+        active_links = {name: {} for _, name in active_columns}
+        no_post_days = {name: "" for _, name in active_columns}
+        competitors = {name: "" for _, name in active_columns}
+        rules = ""
+
+        for row in rows[active_header_index + 1:closed_section_index]:
+            if not row:
+                continue
+            label = _spreadsheet_text(row[0]).casefold()
+            if label in {day.casefold() for day in _WEEKDAYS}:
+                day = next(day for day in _WEEKDAYS if day.casefold() == label)
+                for column, name in active_columns:
+                    value = _spreadsheet_text(row[column] if column < len(row) else None)
+                    active_times[name][day] = "" if value == "--" else value
+            elif label in {"instagram link", "instagram account"}:
+                key = "instagram"
+                for column, name in active_columns:
+                    active_links[name][key] = _spreadsheet_text(
+                        row[column] if column < len(row) else None
+                    )
+            elif label in {"fb link", "facebook account"}:
+                key = "facebook"
+                for column, name in active_columns:
+                    active_links[name][key] = _spreadsheet_text(
+                        row[column] if column < len(row) else None
+                    )
+            elif label in {"website link", "website"}:
+                for column, name in active_columns:
+                    active_links[name]["website"] = _spreadsheet_text(
+                        row[column] if column < len(row) else None
+                    )
+            elif label == "no-post days":
+                for column, name in active_columns:
+                    no_post_days[name] = _spreadsheet_text(
+                        row[column] if column < len(row) else None
+                    )
+            elif label == "competitors to watch":
+                for column, name in active_columns:
+                    competitors[name] = _spreadsheet_text(
+                        row[column] if column < len(row) else None
+                    )
+            elif label.startswith("rules for all brands:"):
+                rules = " ".join(
+                    text for text in (_spreadsheet_text(value) for value in row) if text
+                )
+
+        def append_plans(
+            columns: list[tuple[int, str]],
+            times: dict[str, dict[str, str]],
+            links: dict[str, dict[str, str]],
+            *,
+            status: str,
+            days_off: Optional[dict[str, str]] = None,
+            competitor_notes: Optional[dict[str, str]] = None,
+        ) -> None:
+            for _, name in columns:
+                plans.append(
+                    {
+                        "brand_name": name,
+                        "status": status,
+                        "posting_times": {
+                            day: times.get(name, {}).get(day, "") for day in _WEEKDAYS
+                        },
+                        "social_links": links.get(name, {}),
+                        "no_post_days": (days_off or {}).get(name, ""),
+                        "competitors": (competitor_notes or {}).get(name, ""),
+                    }
+                )
+
+        append_plans(
+            active_columns,
+            active_times,
+            active_links,
+            status="active",
+            days_off=no_post_days,
+            competitor_notes=competitors,
+        )
+
+        closed_marker = next(
+            (
+                index
+                for index, row in enumerate(rows)
+                if any(_spreadsheet_text(value).casefold() == "closed brands" for value in row)
+            ),
+            None,
+        )
+        if closed_marker is not None:
+            closed_header_index = next(
+                (
+                    index
+                    for index in range(closed_marker + 1, len(rows))
+                    if rows[index]
+                    and not _spreadsheet_text(rows[index][0])
+                    and any(
+                        _spreadsheet_text(value)
+                        and not _looks_like_posting_time(_spreadsheet_text(value))
+                        and not _spreadsheet_text(value).startswith("http")
+                        for value in rows[index][1:]
+                    )
+                ),
+                None,
+            )
+            if closed_header_index is not None:
+                closed_header = rows[closed_header_index]
+                closed_columns = [
+                    (index, _spreadsheet_text(value))
+                    for index, value in enumerate(closed_header[1:], start=1)
+                    if _spreadsheet_text(value)
+                ]
+                closed_times = {name: {} for _, name in closed_columns}
+                closed_link_rows: list[tuple[object, ...]] = []
+                day_index = 0
+                for row in rows[closed_header_index + 1:]:
+                    if not row or not any(_spreadsheet_text(value) for value in row):
+                        continue
+                    values = [
+                        _spreadsheet_text(row[column] if column < len(row) else None)
+                        for column, _ in closed_columns
+                    ]
+                    if day_index < len(_WEEKDAYS) and all(
+                        _looks_like_posting_time(value) for value in values if value
+                    ):
+                        day = _WEEKDAYS[day_index]
+                        for (column, name), value in zip(closed_columns, values):
+                            closed_times[name][day] = "" if value == "--" else value
+                        day_index += 1
+                    elif any(value.startswith("http") for value in values):
+                        closed_link_rows.append(row)
+                    if day_index == len(_WEEKDAYS) and len(closed_link_rows) >= 3:
+                        break
+
+                closed_links = {name: {} for _, name in closed_columns}
+                link_keys = ("instagram", "facebook", "website")
+                for link_row, key in zip(closed_link_rows, link_keys):
+                    for column, name in closed_columns:
+                        closed_links[name][key] = _spreadsheet_text(
+                            link_row[column] if column < len(link_row) else None
+                        )
+                append_plans(closed_columns, closed_times, closed_links, status="closed")
+
+        return {"available": True, "plans": plans, "rules": rules}
+    finally:
+        workbook.close()
+
+
+def parse_master_plan(content: bytes) -> dict[str, object]:
     if not content:
         raise ValueError("The spreadsheet export is empty.")
     try:
@@ -137,7 +372,23 @@ def parse_master_plan(content: bytes) -> dict[str, list[dict[str, object]]]:
 
         status_index = headers.get("status")
         event_index = headers.get("upcoming events")
+        brand_fields = {
+            "graphics_checked_by": headers.get("graphics checked by"),
+            "sale_status": headers.get("12.12 sale status"),
+            "graphics_till_date": headers.get("graphics till date"),
+            "planning_till_date": headers.get("planning till date"),
+            "planning_due_date": headers.get("due date for planning"),
+            "planning_date_request": headers.get("planning date request"),
+            "planning_request_status": headers.get("planning request status"),
+            "graphics_due_date": headers.get("due date for graphics"),
+            "graphics_request_status": headers.get("graphics request status"),
+            "social_scheduling_due_date": headers.get(
+                "due date for social media scheduling"
+            ),
+            "social_scheduling_issue": headers.get("delay in scheduling issue"),
+        }
         tasks = []
+        brand_rows = []
         events_by_key: dict[str, dict[str, object]] = {}
         skipped_event_notes = []
         for row_number, row in enumerate(rows, start=2):
@@ -147,6 +398,24 @@ def parse_master_plan(content: bytes) -> dict[str, list[dict[str, object]]]:
             brand_name = str(brand_value or "").strip()
             if not brand_name:
                 continue
+            brand_row: dict[str, object] = {"brand_name": brand_name}
+            for field, column in brand_fields.items():
+                value = row[column] if column is not None and column < len(row) else None
+                brand_row[field] = _spreadsheet_text(value)
+            for field in (
+                "graphics_till_date",
+                "planning_till_date",
+                "planning_due_date",
+                "graphics_due_date",
+                "social_scheduling_due_date",
+            ):
+                brand_row[f"{field}_iso"] = _spreadsheet_date(brand_row[field])
+            brand_row["status"] = (
+                _spreadsheet_text(row[status_index])
+                if status_index is not None and status_index < len(row)
+                else ""
+            )
+            brand_rows.append(brand_row)
             source_status = (
                 str(row[status_index]).strip()
                 if status_index is not None
@@ -247,6 +516,7 @@ def parse_master_plan(content: bytes) -> dict[str, list[dict[str, object]]]:
                         names.append(brand_name)
         return {
             "tasks": tasks,
+            "brands": brand_rows,
             "events": list(events_by_key.values()),
             "skipped_event_notes": skipped_event_notes,
         }

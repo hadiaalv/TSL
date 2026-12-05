@@ -7,11 +7,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261120-brand1" />
-  <link rel="stylesheet" href="/static/workspace.css?v=20261125-task-drawer1" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261206-notifications-cleanup1" />
+  <link rel="stylesheet" href="/static/workspace.css?v=20261206-plan-reports-session1" />
   <link rel="stylesheet" href="/static/shell.css?v=20261127-corporate-ui1" />
-  <link rel="stylesheet" href="/static/dashboard.css?v=20261120-brand1" />
-  <link rel="stylesheet" href="/static/corporate.css?v=20261201-reports-dashboard1" />
+  <link rel="stylesheet" href="/static/dashboard.css?v=20261206-dashboard-ui3" />
+  <link rel="stylesheet" href="/static/corporate.css?v=20261206-workspace-details1" />
   <link rel="icon" type="image/png" href="/public/logo.png" />
   <link rel="apple-touch-icon" href="/public/logo.png" />
 </head>
@@ -35,6 +35,7 @@
         <a href="#tasks/mine" data-route="tasks/mine" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="10" r="3"/><path d="M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662"/></svg></span><span>My Tasks</span><em id="count-mine" class="count-badge hidden">0</em></a>
         <a href="#tasks/all" data-route="tasks/all" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg></span><span>All Tasks</span><em id="open-work-count" class="count-badge">0</em></a>
         <a href="#brands" data-route="brands" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg></span><span>Brand Boards</span></a>
+        <a href="#publishing-plan" data-route="publishing-plan" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true">🗓</span><span>Publishing Plan</span></a>
         <div class="nav-group" id="nav-departments">
           <button type="button" class="nav-group-toggle" id="departments-toggle" aria-expanded="true"><span>Departments</span><span aria-hidden="true">▾</span></button>
           <div id="sidebar-departments" class="nav-group-body"></div>
@@ -92,6 +93,7 @@
               </div>
               <p class="notification-sync-note">Checks every 10 seconds while the workspace is open. Unread alerts stay in your inbox.</p>
               <div id="notification-list"></div>
+              <a id="notification-view-all" class="notification-view-all hidden" href="#notifications">View all notifications</a>
             </section>
           </div>
           <div class="profile-wrap">
@@ -243,7 +245,7 @@
           <button id="btn-drive-import" class="ghost pull-btn" type="button">Load Drive links into brands</button>
           <div class="sheet-import-panel">
             <h3>Master Plan spreadsheet</h3>
-            <p class="muted">Imports dated planning, graphics, and social-scheduling milestones from “Master Plan 26”. Only timezone-qualified event dates are imported; unstructured daily cells and undated event notes are left unchanged.</p>
+            <p class="muted">Syncs dated milestones and timezone-qualified events from “Master Plan 26”, plus weekly schedules, social links, no-post days, competitors, shared rules, and closed brands from “Social Media Managment-||”. Posting plans appear in the Publishing Plan workspace.</p>
             <label for="google-sheet-url">Public Google Sheet URL</label>
             <input id="google-sheet-url" type="url" autocomplete="url" placeholder="https://docs.google.com/spreadsheets/d/…" />
             <div class="pull-row">
@@ -300,6 +302,10 @@
 
       <section id="workspace-view" class="page-view hidden">
         <div id="workspace-root" class="ws-root"></div>
+      </section>
+
+      <section id="publishing-plan-view" class="page-view hidden">
+        <div id="publishing-plan-root" class="ws-root"><p class="muted">Loading Publishing Plan. If this message stays here, reload the page.</p></div>
       </section>
 
       <section id="notifications-view" class="page-view hidden">
@@ -389,16 +395,21 @@
           <div id="board-brand-logo" class="brand-logo-header" aria-hidden="true"></div>
           <div><span class="eyebrow">Brand workspace</span><h2 id="board-title"></h2><p id="board-description" class="muted"></p>
           <button id="edit-board-details" class="text-link sa-only hidden" type="button">Edit details &amp; add logo</button>
+          <button id="delete-brand" class="destructive-action sa-only hidden" type="button">Delete brand and its data</button>
           </div>
         </div>
         <button id="board-close" class="ghost" type="button">← All brands</button>
       </header>
       <form id="board-edit-form" class="board-edit-form sa-only hidden">
-        <input id="board-edit-name" aria-label="Board title" maxlength="160" required />
-        <input id="board-edit-description" aria-label="Board description" maxlength="2000" />
-        <label class="logo-upload-field">Replace logo <input id="board-logo-file" type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" /></label>
-        <button type="button" id="remove-brand-logo" class="ghost">Remove logo</button>
-        <button type="submit">Save details</button>
+        <div class="board-edit-fields">
+          <label>Brand name <input id="board-edit-name" maxlength="160" required /></label>
+          <label>Description <input id="board-edit-description" maxlength="2000" /></label>
+          <label class="logo-upload-field">Replace logo <input id="board-logo-file" type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" /></label>
+        </div>
+        <div class="board-edit-actions">
+          <button type="button" id="remove-brand-logo" class="ghost">Remove logo</button>
+          <button type="submit">Save details</button>
+        </div>
       </form>
       <nav class="brand-tabs" role="tablist" aria-label="Brand sections">
         <button type="button" role="tab" class="brand-tab active" data-brand-tab="board" aria-selected="true">Board</button>
@@ -494,21 +505,26 @@
   </div>
 
   <div id="event-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="event-modal-title">
-    <form id="event-form" class="modal-card">
+    <form id="event-form" class="modal-card modal-card-wide event-form">
       <h3 id="event-modal-title">Schedule an event</h3>
-      <label>Event title <input id="event-title" maxlength="180" required placeholder="Campaign launch, shoot, meeting…" /></label>
-      <label>Participating brands <select id="event-brands" multiple required size="5"></select></label>
-      <p class="muted">Select every brand participating in this event.</p>
-      <label>Type
-        <select id="event-type">
-          <option value="event">Event</option><option value="scheduled_post">Scheduled post</option>
-          <option value="shoot">Shoot</option><option value="meeting">Meeting</option>
-          <option value="deadline">Deadline</option><option value="campaign_launch">Campaign launch</option>
-        </select>
-      </label>
-      <label>Start date and time <input id="event-start" type="datetime-local" required /></label>
-      <label>End date and time <input id="event-end" type="datetime-local" /></label>
-      <label>Notes <textarea id="event-notes" rows="3" maxlength="2000"></textarea></label>
+      <label class="event-title-field">Event title <input id="event-title" maxlength="180" required placeholder="Campaign launch, shoot, meeting…" /></label>
+      <fieldset class="event-brand-field">
+        <legend>Participating brands</legend>
+        <div id="event-brands" class="event-brand-list"></div>
+        <small>Select every brand participating in this event.</small>
+      </fieldset>
+      <div class="event-form-grid">
+        <label>Type
+          <select id="event-type">
+            <option value="event">Event</option><option value="scheduled_post">Scheduled post</option>
+            <option value="shoot">Shoot</option><option value="meeting">Meeting</option>
+            <option value="deadline">Deadline</option><option value="campaign_launch">Campaign launch</option>
+          </select>
+        </label>
+        <label>Start date and time <input id="event-start" type="datetime-local" required /></label>
+        <label>End date and time <input id="event-end" type="datetime-local" /></label>
+      </div>
+      <label class="event-notes-field">Notes <textarea id="event-notes" rows="3" maxlength="2000"></textarea></label>
       <p id="event-form-error" class="form-error" role="alert"></p>
       <div class="modal-actions">
         <button type="button" class="ghost" id="event-cancel">Cancel</button>
@@ -590,9 +606,9 @@
   </aside>
 
   <script src="/static/emoji.js?v=20261025-emoji"></script>
-  <script src="/static/app.js?v=20261127-profile-photo-routing2"></script>
-  <script src="/static/workspace.js?v=20261201-reports-dashboard1"></script>
+  <script src="/static/app.js?v=20261206-notifications-cleanup1"></script>
+  <script src="/static/workspace.js?v=20261206-plan-reports-session1"></script>
   <script src="/static/attendance.js?v=20261127-corporate-ui1"></script>
-  <script src="/static/dashboard.js?v=20261201-reports-dashboard1"></script>
+  <script src="/static/dashboard.js?v=20261206-dashboard-ui3"></script>
 </body>
 </html>

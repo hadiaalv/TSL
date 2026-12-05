@@ -147,12 +147,27 @@ def _token(user_id: str) -> dict[str, Any]:
 
 
 def status(user_id: str) -> dict[str, Any]:
-    row = db.get_slack_token(user_id)
+    try:
+        row = db.get_slack_token(user_id)
+    except RuntimeError as exc:
+        if "Stored Google credentials cannot be decrypted" not in str(exc):
+            raise
+        return {
+            "configured": settings.slack_ready,
+            "connected": False,
+            "team_name": "",
+            "slack_user_id": "",
+            "connection_error": (
+                "The saved Slack connection cannot be decrypted. Restore the "
+                "original AUTH_SECRET or reconnect Slack."
+            ),
+        }
     return {
         "configured": settings.slack_ready,
         "connected": bool(row),
         "team_name": (row or {}).get("team_name", ""),
         "slack_user_id": (row or {}).get("slack_user_id", ""),
+        "connection_error": "",
     }
 
 

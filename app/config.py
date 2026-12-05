@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     auth_secret: str = "change-me-to-a-long-random-string"
     auth_username: str = "admin"
     auth_password: str = "admin1234"
-    auth_session_hours: int = 168
+    auth_session_hours: int = 720
     auth_bypass_local: bool = False
 
     google_client_id: str = ""

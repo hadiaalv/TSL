@@ -191,6 +191,31 @@ class WorkspaceEventApiTests(unittest.TestCase):
         self.assertEqual(report.status_code, 200, report.text)
         self.assertEqual(report.json()["totals"]["tasks"], 2)
 
+        brand_report = self.admin_client.get(
+            "/api/reports/overview",
+            params={
+                "start": (now - timedelta(days=1)).isoformat(),
+                "end": (now + timedelta(days=1)).isoformat(),
+                "event_id": event_id,
+                "business_id": self.brand_one["id"],
+            },
+        )
+        self.assertEqual(brand_report.status_code, 200, brand_report.text)
+        self.assertEqual(brand_report.json()["totals"]["tasks"], 1)
+
+        outside_brand = db.create_business("Outside Event Brand")
+        outside_event_report = self.admin_client.get(
+            "/api/reports/overview",
+            params={
+                "start": (now - timedelta(days=1)).isoformat(),
+                "end": (now + timedelta(days=1)).isoformat(),
+                "event_id": event_id,
+                "business_id": outside_brand["id"],
+            },
+        )
+        self.assertEqual(outside_event_report.status_code, 200, outside_event_report.text)
+        self.assertEqual(outside_event_report.json()["totals"]["tasks"], 0)
+
     def test_employee_report_includes_assigned_tasks_with_and_without_logged_time(self):
         completed = db.create_task(
             business_id=self.brand_one["id"],

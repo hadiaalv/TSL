@@ -20,7 +20,7 @@
   const EVENT_LABEL = {
     assignment: "Assigned", review: "Review requested", unassignment: "Removed", reassignment: "Reassigned",
     mention: "Mentioned", comment: "New comment", approval: "Approval", admin: "Admin update",
-    event: "Event", event_update: "Event updated",
+    event: "Event", event_update: "Event updated", task_request: "Task request",
   };
 
   const state = {
@@ -159,6 +159,26 @@
     if (route.view === "workspace") renderWorkspace().catch((e) => toast(e.message));
     else if (route.view === "notifications") renderNotifications().catch((e) => toast(e.message));
     else if (route.view === "announcements") renderAnnouncements().catch((e) => toast(e.message));
+    else if (route.view === "publishing-plan") {
+      renderPublishingPlan().catch((error) => {
+        console.error("Publishing Plan rendering failed:", error);
+        const root = $("#publishing-plan-root");
+        if (root) {
+          root.innerHTML = `<section class="master-plan-load-error" role="alert">
+            <h2>Publishing Plan could not load</h2>
+            <p>${esc(error.message || "An unexpected error occurred.")}</p>
+            <button type="button" class="primary-action" id="publishing-plan-retry">Try again</button>
+          </section>`;
+          $("#publishing-plan-retry")?.addEventListener("click", () => {
+            renderPublishingPlan().catch((retryError) => {
+              console.error("Publishing Plan retry failed:", retryError);
+              root.querySelector(".master-plan-load-error p").textContent = retryError.message;
+            });
+          });
+        }
+        toast(`Publishing Plan failed to load: ${error.message}`);
+      });
+    }
     else if (route.view === "reports") renderReports().catch((e) => toast(e.message));
     else if (route.view === "deptmgmt") renderDeptMgmt().catch((e) => toast(e.message));
     if (route.view === "workspace") {
@@ -201,6 +221,9 @@
     if (!root) return;
     const isDept = route.scope === "dept";
     const dept = isDept ? deptById(route.departmentId) : null;
+    const canRequestTask = !state.canManageTasks
+      && state.departmentIds.length > 0
+      && (!isDept || state.departmentIds.includes(route.departmentId));
     const f = state.filters;
     const chips = Object.entries(SCOPES).map(([k, label]) =>
       `<a href="#tasks/${k}" class="ws-chip${route.scope === k ? " active" : ""}">${esc(label)}</a>`).join("");
@@ -211,7 +234,9 @@
           <h2>${esc(isDept ? (dept?.name || "Department") : SCOPES[route.scope] || "Tasks")}</h2>
           ${dept?.description ? `<p class="muted">${esc(dept.description)}</p>` : ""}
         </div>
-        ${state.canManageTasks && (!isDept || canManageDepartment(route.departmentId)) ? `<button type="button" class="primary-action" id="ws-new-task">+ New task</button>` : ""}
+        ${state.canManageTasks && (!isDept || canManageDepartment(route.departmentId))
+          ? `<button type="button" class="primary-action" id="ws-new-task">+ New task</button>`
+          : canRequestTask ? `<button type="button" class="primary-action" id="ws-new-task">+ Request a task</button>` : ""}
       </div>
       <div class="ws-chips">${chips}</div>
       <div class="ws-filters">
@@ -257,9 +282,9 @@
       ? `<span class="avatars">${names.slice(0, 3).map((a) => `<span class="avatar" title="${esc(a.display_name)}">${esc(initials(a.display_name))}</span>`).join("")}${names.length > 3 ? `<span class="avatar more">+${names.length - 3}</span>` : ""}</span>`
       : `<span class="muted unassigned-tag">Unassigned</span>`;
     const overdue = t.deadline && fmtDate(t.deadline) < today() && !["done", "cancelled"].includes(t.status);
-    const canMove = state.canManageTasks
+    const canMove = t.triage_status !== "pending" && (state.canManageTasks
       ? canManageTask(t)
-      : (t.assignee_ids || []).includes(state.me?.id);
+      : (t.assignee_ids || []).includes(state.me?.id));
     return `<article class="ws-card" draggable="${canMove}" tabindex="0" data-id="${esc(t.id)}" data-status="${esc(t.status)}">
       <div class="ws-card-top">${deptChip(t.department_id, t.department_name, t.department_color)}
         <span class="brand-chip"><span class="brand-chip-label">Brand:</span> ${esc(businessName)}</span>
@@ -268,7 +293,7 @@
       <h4>${esc(t.title)}</h4>
       <div class="ws-card-meta">
         ${avatars}
-        <span class="ws-status">${esc(STATUS_LABEL[t.status] || t.status)}</span>
+        <span class="ws-status">${t.triage_status === "pending" ? "Needs lead review" : esc(STATUS_LABEL[t.status] || t.status)}</span>
         ${t.deadline ? `<span class="due${overdue ? " overdue" : ""}">📅 ${esc(fmtDate(t.deadline))}</span>` : ""}
         <span class="comments-count" title="Comments">💬 ${t.comment_count || 0}${t.unread_comments ? `<i class="unread-dot" title="Unread conversation"></i>` : ""}</span>
       </div>
@@ -386,20 +411,24 @@
       status: "open",
       deadline: "",
       assignees: [],
-      assignee_ids: [],
+      assignee_ids: state.canManageTasks ? [] : [state.me.id],
       checklist: [],
       links: [],
       business_id: defaultBusinessId,
-      department_id: defaults.department_id || "",
+      department_id: defaults.department_id || (!state.canManageTasks ? state.departmentIds[0] : ""),
       comment_count: 0,
     };
     state.drawerTaskId = taskId || "";
     const draft = { assignee_ids: [...(view.assignee_ids || [])], checklist: (view.checklist || []).map((c) => ({ ...c })), links: (view.links || []).map((l) => ({ ...l })) };
     const isAssignee = task && (task.assignee_ids || []).includes(state.me.id);
-    const canEdit = task ? canManageTask(task) : state.canManageTasks;
+    const isEmployeeRequest = !task && state.me?.role === "operator";
+    const canEdit = task ? canManageTask(task) : state.canManageTasks || isEmployeeRequest;
     const canStatus = task
-      ? (state.canManageTasks ? canManageTask(task) : isAssignee)
+      ? (task.triage_status !== "pending" && (state.canManageTasks ? canManageTask(task) : isAssignee))
       : state.canManageTasks;
+    const canReviewRequest = Boolean(
+      task && task.triage_status === "pending" && state.canManageTasks && canManageTask(task),
+    );
     const loadDeptMembers = async (deptId) => {
       if (!deptId || !state.canManageTasks) { deptMembers = []; return; }
       try { deptMembers = await api(`/api/departments/${encodeURIComponent(deptId)}/members`); } catch { deptMembers = []; }
@@ -412,7 +441,7 @@
     let assignOpen = false;
     const paint = () => {
       const activeMembers = deptMembers.filter((m) => m.status === "active");
-      const assignBlock = canEdit
+      const assignBlock = canEdit && state.canManageTasks
         ? (view.department_id
           ? `<details class="assign-pop"${assignOpen ? " open" : ""}><summary>＋ Assign people</summary>
               <p class="assign-brand">For brand: <strong>${esc(view.business_name || (state.businesses.find((b) => b.id === view.business_id)?.name) || "General")}</strong></p>
@@ -421,34 +450,40 @@
           : `<p class="muted">Choose a department first.</p>`)
         : "";
       const side = `<aside class="td-side">
-          <div class="td-field"><span>Status</span><select name="status" form="drawer-form" ${canStatus ? "" : "disabled"}>
-            ${Object.entries(STATUS_LABEL).map(([k, v]) => `<option value="${k}"${view.status === k ? " selected" : ""}>${v}</option>`).join("")}
-          </select></div>
-          <div class="td-field"><span>Priority</span><select name="priority" form="drawer-form" ${canEdit ? "" : "disabled"}>
+          ${isEmployeeRequest || task?.triage_status === "pending"
+            ? `<div class="td-field"><span>Status</span><strong class="triage-pending">Waiting for lead triage</strong></div>`
+            : `<div class="td-field"><span>Status</span><select name="status" form="drawer-form" ${canStatus ? "" : "disabled"}>
+                ${Object.entries(STATUS_LABEL).map(([k, v]) => `<option value="${k}"${view.status === k ? " selected" : ""}>${v}</option>`).join("")}
+              </select></div>`}
+          <div class="td-field"><span>${isEmployeeRequest ? "Requested priority" : "Priority"}</span><select name="priority" form="drawer-form" ${canEdit ? "" : "disabled"}>
             ${[["P0", "Critical"], ["P1", "High"], ["P2", "Medium"], ["P3", "Low"]].map(([k, v]) => `<option value="${k}"${(view.priority || "P2") === k ? " selected" : ""}>${v}</option>`).join("")}
           </select></div>
           <div class="td-field"><span>Assignees</span>
             <div class="assignee-chips">${draft.assignee_ids.map((id) => `<span class="assignee-chip"><span class="avatar">${esc(initials(nameOf(id)))}</span>${esc(nameOf(id))}${canEdit ? `<button type="button" data-remove-assignee="${esc(id)}" aria-label="Remove">×</button>` : ""}</span>`).join("") || `<span class="muted">Unassigned</span>`}</div>
             ${assignBlock}
           </div>
-          <div class="td-field"><span>Department</span><select name="department_id" form="drawer-form" ${canEdit ? "" : "disabled"} ${!task && state.me?.role === "admin" ? "required" : ""}>
-            ${!task && state.me?.role === "admin"
+          <div class="td-field"><span>Department</span><select name="department_id" form="drawer-form" ${canEdit ? "" : "disabled"} ${!task && (state.me?.role === "admin" || isEmployeeRequest) ? "required" : ""}>
+            ${!task && (state.me?.role === "admin" || isEmployeeRequest)
               ? `<option value="" disabled${view.department_id ? "" : " selected"}>Choose a department</option>`
               : `<option value="">— None —</option>`}
             ${state.departments.filter((d) => !canEdit || canManageDepartment(d.id)).map((d) => `<option value="${esc(d.id)}"${view.department_id === d.id ? " selected" : ""}>${esc(d.name)}</option>`).join("")}
           </select></div>
           ${task ? `<div class="td-field"><span>Brand</span><strong class="td-brand-name">${esc(view.business_name || "General")}</strong></div>` : ""}
           <div class="td-field"><span>Due date</span><input type="date" name="deadline" form="drawer-form" value="${esc(fmtDate(view.deadline))}" ${canEdit ? "" : "disabled"} /></div>
+          ${task && canEdit ? `<label class="td-field"><span>Reason for deadline changes</span><input name="deadline_change_reason" form="drawer-form" maxlength="1000" placeholder="Required when changing the deadline" /></label>` : ""}
           ${canEdit && !task ? `<div class="td-field"><span>Brand</span><select name="business_id" form="drawer-form" required>${state.businesses.map((b) => `<option value="${esc(b.id)}"${view.business_id === b.id ? " selected" : ""}>${esc(b.name)}</option>`).join("")}</select></div>` : ""}
-          ${canEdit && !task ? `<label class="td-field"><span><input type="checkbox" name="requires_approval" form="drawer-form" /> Requires approval</span></label>
+          ${state.canManageTasks && canEdit && !task ? `<label class="td-field"><span><input type="checkbox" name="requires_approval" form="drawer-form" /> Requires approval</span></label>
             <label class="td-field"><span>Assign approval to</span><select name="approver_user_id" form="drawer-form"><option value="">Select approver</option>${state.members.filter((m) => m.id !== state.me?.id).map((m) => `<option value="${esc(m.id)}">${esc(m.display_name)}</option>`).join("")}</select></label>
             <label class="td-field"><span>External approver (optional)</span><input name="approver_name" form="drawer-form" maxlength="160" placeholder="Client or outside reviewer" /></label>` : ""}
+          ${canReviewRequest ? `<div class="td-field"><span>Lead decision</span><textarea id="triage-comment" rows="2" maxlength="2000" placeholder="Reason required when rejecting"></textarea>
+            <div class="drawer-actions"><button type="button" class="primary-action" data-triage-action="approve">Approve request</button><button type="button" class="ghost" data-triage-action="reject">Reject request</button></div></div>` : ""}
           ${task ? `<p class="muted drawer-time">⏱ Tracked: ${esc(formatDuration(task.tracked_seconds || 0))}${(task.running_timers || []).length ? ` · running: ${(task.running_timers || []).map((r) => esc(nameOf(r.user_id))).join(", ")}` : ""}<br />Your time is logged while you are an assignee and the task is In Progress.</p>
             <div class="drawer-actions">
-              ${isAssignee && !task.acknowledged ? `<button type="button" class="primary-action" data-task-action="acknowledge">Acknowledge task</button>` : ""}
-              ${isAssignee && task.acknowledged && task.status === "open" ? `<button type="button" class="primary-action" data-task-action="start">Start working</button>` : ""}
+              ${isAssignee && task.triage_status !== "pending" && !task.acknowledged ? `<button type="button" class="primary-action" data-task-action="acknowledge">Acknowledge task</button>` : ""}
+              ${isAssignee && task.triage_status !== "pending" && task.acknowledged && task.status === "open" ? `<button type="button" class="primary-action" data-task-action="start">Start working</button>` : ""}
               ${isAssignee && task.status === "in_progress" ? `<button type="button" class="ghost" data-task-action="pause">Pause work</button>` : ""}
               ${isAssignee && task.status === "paused" ? `<button type="button" class="primary-action" data-task-action="resume">Resume work</button>` : ""}
+              ${state.isSA ? `<button type="button" class="destructive-action" data-delete-task>Delete task permanently</button>` : ""}
             </div>` : ""}
         </aside>`;
       panel.innerHTML = `
@@ -476,10 +511,10 @@
           </div>
 
           <p id="drawer-error" class="form-error" role="alert"></p>
-          ${!task && canEdit ? `<div class="drawer-actions"><button type="submit" class="primary-action">Create task</button></div>` : ""}
+          ${!task && canEdit ? `<div class="drawer-actions"><button type="submit" class="primary-action">${isEmployeeRequest ? "Send for lead review" : "Create task"}</button></div>` : ""}
         </form>
         ${task ? `<section class="drawer-comments">
-          <section class="drawer-section"><h4>Activity timeline</h4><ol class="task-timeline">${events.map((event) => `<li><strong>${esc(event.event_type.replace(/_/g, " "))}</strong><time>${esc(formatTimestamp(event.created_at))}</time>${event.actor_name ? `<span>${esc(event.actor_name)}</span>` : ""}</li>`).join("") || `<li class="muted">No activity yet.</li>`}</ol></section>
+          <section class="drawer-section"><h4>Activity timeline</h4><ol class="task-timeline">${events.map((event) => `<li><strong>${esc(event.event_type.replace(/_/g, " "))}</strong><time>${esc(formatTimestamp(event.created_at))}</time>${event.actor_name ? `<span>${esc(event.actor_name)}</span>` : ""}${event.event_type === "deadline_changed" ? `<span>${esc(event.previous_deadline || "No deadline")} → ${esc(event.new_deadline || "No deadline")}${event.comment ? ` · ${esc(event.comment)}` : ""}</span>` : event.comment ? `<span>${esc(event.comment)}</span>` : ""}</li>`).join("") || `<li class="muted">No activity yet.</li>`}</ol></section>
           <h4>Conversation <span class="muted">(${comments.length})</span></h4>
           <div class="comment-list">${comments.map((c) => `<article class="comment"><strong>${esc(c.author_display_name || c.author_username)}</strong> <time>${esc(formatTimestamp(c.created_at))}</time><p>${esc(c.content).replace(/(^|\s)@([\w.-]+)/g, '$1<span class="mention">@$2</span>')}</p></article>`).join("") || `<p class="muted">No comments yet.</p>`}</div>
           <form id="comment-form" class="comment-form">
@@ -509,8 +544,8 @@
         } else {
           body.checklist = draft.checklist;
         }
-        body.status = fd.get("status");
-        body.priority = fd.get("priority");
+        body.status = fd.get("status") || "open";
+        body.priority = fd.get("priority") || "P2";
         return body;
       };
       const syncView = () => {
@@ -531,12 +566,44 @@
           if (reload) await openTask(task.id);
         }
       };
+      panel.querySelector("[data-delete-task]")?.addEventListener("click", async (event) => {
+        if (!window.confirm(`Permanently delete "${task.title}" and its comments, approvals, assignment history, and time logs? This cannot be undone.`)) return;
+        const button = event.currentTarget;
+        button.disabled = true;
+        try {
+          await api(`/api/tasks/${encodeURIComponent(task.id)}`, { method: "DELETE" });
+          closeDrawer();
+          toast("Task and its related records deleted.");
+          afterChange();
+        } catch (error) {
+          button.disabled = false;
+          toast(`Could not delete task: ${error.message}`);
+        }
+      });
       document.querySelectorAll("[data-task-action]").forEach((button) => button.addEventListener("click", async () => {
         try {
           await api(`/api/tasks/${encodeURIComponent(task.id)}/${button.dataset.taskAction}`, { method: "POST" });
           await openTask(task.id);
           afterChange();
         } catch (error) { toast(error.message); }
+      }));
+      document.querySelectorAll("[data-triage-action]").forEach((button) => button.addEventListener("click", async () => {
+        const comment = $("#triage-comment")?.value.trim() || "";
+        if (button.dataset.triageAction === "reject" && !comment) {
+          $("#triage-comment")?.focus();
+          $("#drawer-error").textContent = "Add a reason before rejecting this request.";
+          return;
+        }
+        try {
+          await api(`/api/tasks/${encodeURIComponent(task.id)}/triage`, json("POST", {
+            action: button.dataset.triageAction,
+            comment,
+          }));
+          await openTask(task.id);
+          afterChange();
+        } catch (error) {
+          $("#drawer-error").textContent = error.message;
+        }
       }));
       const autosave = (name, build) => {
         if (!task) return;
@@ -577,7 +644,22 @@
       }));
       autosave("title", (v) => ({ title: v.trim() }));
       autosave("description", (v) => ({ description: v }));
-      autosave("deadline", (v) => ({ deadline: v || null }));
+      const deadlineInput = document.querySelector("#task-drawer-panel [name=deadline]");
+      deadlineInput?.addEventListener("change", () => {
+        if (!task) return;
+        const value = deadlineInput.value;
+        const previousDeadline = fmtDate(task.deadline);
+        const reasonInput = document.querySelector("#task-drawer-panel [name=deadline_change_reason]");
+        const reason = reasonInput?.value.trim() || "";
+        if (value !== previousDeadline && !reason) {
+          $("#drawer-error").textContent = "Explain why the deadline is changing.";
+          deadlineInput.value = previousDeadline;
+          reasonInput?.focus();
+          return;
+        }
+        syncView();
+        persist({ deadline: value || null, deadline_change_reason: reason }, true);
+      });
       autosave("status", (v) => ({ status: v }));
       autosave("priority", (v) => ({ priority: v }));
       form.querySelectorAll("[data-check]").forEach((box) => box.addEventListener("change", () => {
@@ -622,6 +704,7 @@
           }));
           closeDrawer();
           afterChange();
+          toast(isEmployeeRequest ? "Task request sent to your department lead." : "Task created.");
         } catch (error) {
           errorEl.textContent = error.message;
         }
@@ -793,8 +876,8 @@
     $("#announcement-form")?.remove();
     const departmentIds = new Set(item?.department_ids || []);
     const userIds = new Set(item?.user_ids || []);
-    const departmentOptions = state.departments.map((d) => `<label><input type="checkbox" name="department_ids" value="${esc(d.id)}"${departmentIds.has(d.id) ? " checked" : ""}> ${esc(d.name)}</label>`).join("");
-    const userOptions = state.members.map((user) => `<label><input type="checkbox" name="user_ids" value="${esc(user.id)}"${userIds.has(user.id) ? " checked" : ""}> ${esc(user.display_name || user.username)}</label>`).join("");
+    const departmentOptions = state.departments.map((d) => `<label class="announcement-audience-option"><input type="checkbox" name="department_ids" value="${esc(d.id)}"${departmentIds.has(d.id) ? " checked" : ""}><span>${esc(d.name)}</span></label>`).join("");
+    const userOptions = state.members.map((user) => `<label class="announcement-audience-option"><input type="checkbox" name="user_ids" value="${esc(user.id)}"${userIds.has(user.id) ? " checked" : ""}><span>${esc(user.display_name || user.username)}</span></label>`).join("");
     const dateInput = (value) => {
       if (!value) return "";
       const date = new Date(value);
@@ -808,8 +891,8 @@
         <label>Description<textarea name="content" rows="5" maxlength="20000">${esc(item?.content || "")}</textarea></label>
         <label>Priority<select name="importance"><option value="normal"${item?.importance === "normal" || !item ? " selected" : ""}>Normal</option><option value="important"${item?.importance === "important" ? " selected" : ""}>Important</option><option value="critical"${item?.importance === "critical" ? " selected" : ""}>Critical</option></select></label>
         <label>Audience<select name="audience" id="announcement-audience"><option value="all"${item?.audience === "all" || !item ? " selected" : ""}>All employees</option><option value="departments"${item?.audience === "departments" ? " selected" : ""}>Selected departments</option><option value="users"${item?.audience === "users" ? " selected" : ""}>Selected employees</option></select></label>
-        <fieldset id="announcement-departments"><legend>Departments</legend>${departmentOptions}</fieldset>
-        <fieldset id="announcement-users"><legend>Employees</legend>${userOptions || '<p class="muted">No active employees available.</p>'}</fieldset>
+        <fieldset id="announcement-departments" class="announcement-audience-picker"><legend>Departments</legend><div class="announcement-audience-options">${departmentOptions || '<p class="muted">No departments available.</p>'}</div></fieldset>
+        <fieldset id="announcement-users" class="announcement-audience-picker"><legend>Employees</legend><div class="announcement-audience-options">${userOptions || '<p class="muted">No active employees available.</p>'}</div></fieldset>
         <label>Publish date <input name="publish_at" type="datetime-local" value="${esc(dateInput(item?.publish_at))}"></label>
         <label>Expiry date <input name="expires_at" type="datetime-local" value="${esc(dateInput(item?.expires_at))}"></label>
         <label>Attachment URL<input name="attachment_url" type="url" maxlength="2000" value="${esc(item?.attachment_url || "")}"></label>
@@ -863,6 +946,371 @@
     });
   }
 
+  // ── Publishing Plan dashboard ──────────────────────────────
+  async function renderPublishingPlan() {
+    const root = $("#publishing-plan-root");
+    if (!root) return;
+    root.innerHTML = `<p class="muted">Loading the publishing plan…</p>`;
+    let data;
+    try {
+      data = await api("/api/publishing-plan");
+    } catch (error) {
+      root.innerHTML = `<section class="master-plan-load-error" role="alert">
+        <h2>Publishing Plan could not load</h2>
+        <p>${esc(error.message || "An unexpected error occurred.")}</p>
+        <button type="button" class="primary-action" id="publishing-plan-retry">Try again</button>
+      </section>`;
+      $("#publishing-plan-retry")?.addEventListener("click", () => {
+        renderPublishingPlan().catch((retryError) => {
+          console.error("Publishing Plan retry failed:", retryError);
+          root.querySelector(".master-plan-load-error p").textContent = retryError.message;
+        });
+      });
+      return;
+    }
+
+    const brandRows = data.brand_rows || [];
+    const metrics = data.metrics || {};
+    const statusValues = [...new Set(brandRows.map((row) => row.status).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b));
+    const urgentBrands = new Set((data.urgent_rows || []).map((row) => row.brand_name));
+    const displayValue = (value) => value ? esc(value) : "—";
+    const formatPlanDate = (value, fallback) => {
+      if (!value) return displayValue(fallback);
+      const parsed = new Date(`${value}T00:00:00`);
+      return Number.isNaN(parsed.getTime())
+        ? displayValue(fallback)
+        : esc(new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(parsed));
+    };
+    const canEditPlan = state.isSA;
+    const rowMeta = (row) => {
+      const search = Object.values(row).filter((value) => typeof value === "string")
+        .join(" ").toLocaleLowerCase();
+      const requestText = [
+        row.planning_date_request,
+        row.planning_request_status,
+        row.graphics_request_status,
+        row.social_scheduling_issue,
+      ].some((value) => String(value || "").trim());
+      return {
+        search,
+        status: String(row.status || ""),
+        urgent: urgentBrands.has(row.brand_name),
+        sale: Boolean(String(row.sale_status || "").trim()),
+        request: requestText,
+        writing: /writ|planning/i.test(row.status || ""),
+        designing: /design|graphic/i.test(row.status || ""),
+      };
+    };
+    const planningRequests = brandRows.filter((row) => rowMeta(row).request).length;
+    const phaseCount = (pattern) => brandRows.filter((row) => pattern.test(row.status || "")).length;
+    const due = (iso, fallback) => formatPlanDate(iso, fallback);
+    const field = (label, value) => `
+      <div class="master-plan-detail">
+        <span>${esc(label)}</span><strong>${displayValue(value)}</strong>
+      </div>`;
+    const brandCards = brandRows.map((row) => {
+      const meta = rowMeta(row);
+      const deadlineFields = [
+        ["Planning due", row.planning_due_date_iso, row.planning_due_date],
+        ["Graphics due", row.graphics_due_date_iso, row.graphics_due_date],
+        ["Social scheduling", row.social_scheduling_due_date_iso, row.social_scheduling_due_date],
+      ];
+      const activeDeadlines = deadlineFields.filter(([, iso, fallback]) => iso || fallback);
+      const urgency = (data.urgent_rows || []).find((item) => item.brand_name === row.brand_name);
+      const planDates = [
+        row.planning_due_date_iso,
+        row.graphics_due_date_iso,
+        row.social_scheduling_due_date_iso,
+        row.planning_till_date_iso,
+        row.graphics_till_date_iso,
+      ].filter((value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")));
+      return `
+        <article class="master-plan-brand-card"
+          data-plan-search="${esc(meta.search)}"
+          data-plan-dates="${esc(planDates.join("|"))}"
+          data-plan-status="${esc(meta.status)}"
+          data-plan-urgent="${meta.urgent ? "yes" : "no"}"
+          data-plan-sale="${meta.sale ? "yes" : "no"}"
+          data-plan-request="${meta.request ? "yes" : "no"}"
+          data-plan-writing="${meta.writing ? "yes" : "no"}"
+          data-plan-designing="${meta.designing ? "yes" : "no"}">
+          <header class="master-plan-brand-card-head">
+            <div class="master-plan-brand-title">
+              <h3>${displayValue(row.brand_name)}</h3>
+              <div class="master-plan-badges">
+                ${row.status ? `<span class="master-plan-status">${esc(row.status)}</span>` : `<span class="master-plan-status is-empty">No status</span>`}
+                ${row.sale_status ? `<span class="master-plan-sale">${esc(row.sale_status)}</span>` : ""}
+                ${row.manual_entry ? `<span class="master-plan-source-tag">Dashboard entry</span>` : ""}
+              </div>
+            </div>
+            ${canEditPlan ? `<button type="button" class="master-plan-edit" data-plan-edit="${esc(JSON.stringify(row))}">Edit</button>` : ""}
+          </header>
+          ${urgency ? `<button type="button" class="master-plan-card-alert" data-plan-alert="${esc(row.brand_name)}">
+            <strong>Needs attention</strong>
+            <span>${urgency.deadlines.map((deadline) => `${esc(deadline.phase)} · ${formatPlanDate(deadline.date, deadline.date)}`).join(" / ")}</span>
+          </button>` : ""}
+          <div class="master-plan-card-highlights">
+            ${field("Planning due", due(row.planning_due_date_iso, row.planning_due_date))}
+            ${field("Graphics due", due(row.graphics_due_date_iso, row.graphics_due_date))}
+            ${field("Sale status", row.sale_status)}
+          </div>
+          ${row.planning_date_request || row.planning_request_status ? `
+            <section class="master-plan-request-box">
+              <div class="master-plan-section-label">Planning request</div>
+              <p>${displayValue(row.planning_date_request)}</p>
+              ${row.planning_request_status ? `<span class="master-plan-request-status">${esc(row.planning_request_status)}</span>` : ""}
+            </section>` : ""}
+          <details class="master-plan-card-more">
+            <summary>More details</summary>
+            <div class="master-plan-details-grid">
+              ${field("Graphics checked by", row.graphics_checked_by)}
+              ${field("Planning till", due(row.planning_till_date_iso, row.planning_till_date))}
+              ${field("Graphics till", due(row.graphics_till_date_iso, row.graphics_till_date))}
+              ${field("Graphics request status", row.graphics_request_status)}
+              ${field("Social scheduling due", due(row.social_scheduling_due_date_iso, row.social_scheduling_due_date))}
+              ${field("Scheduling notes", row.social_scheduling_issue)}
+            </div>
+          </details>
+        </article>`;
+    }).join("");
+
+    const editorFields = [
+      ["graphics_checked_by", "Graphics checked by", "text"],
+      ["sale_status", "12.12 sale status", "text"],
+      ["graphics_till_date_iso", "Graphics till date", "date"],
+      ["planning_till_date_iso", "Planning till date", "date"],
+      ["status", "Status / phase", "text"],
+      ["planning_due_date_iso", "Due date for planning", "date"],
+      ["planning_date_request", "Planning date request", "text"],
+      ["planning_request_status", "Planning request status", "text"],
+      ["graphics_due_date_iso", "Due date for graphics", "date"],
+      ["graphics_request_status", "Graphics request status", "text"],
+      ["social_scheduling_due_date_iso", "Social scheduling due date", "date"],
+      ["social_scheduling_issue", "Social scheduling notes", "text"],
+    ];
+    const editor = canEditPlan ? `
+      <dialog id="master-plan-editor" class="master-plan-editor">
+        <form class="master-plan-editor-form">
+          <div class="master-plan-editor-heading">
+            <div><span class="eyebrow">Super admin</span><h2 id="master-plan-editor-title">Add a brand</h2></div>
+            <button type="button" id="master-plan-editor-close" class="master-plan-editor-close" aria-label="Close editor">×</button>
+          </div>
+          <label class="master-plan-editor-brand">Brand name
+            <input name="brand_name" required maxlength="160" placeholder="Enter brand name" />
+          </label>
+          <section><h3>Progress and sale</h3>
+            <div class="master-plan-editor-fields">${editorFields.slice(0, 5).map(([name, label, type]) => `
+              <label>${esc(label)}<input name="${esc(name)}" type="${esc(type)}" ${type === "text" ? 'maxlength="500"' : ""} /></label>
+            `).join("")}</div>
+          </section>
+          <section><h3>Deadlines and requests</h3>
+            <div class="master-plan-editor-fields">${editorFields.slice(5).map(([name, label, type]) => `
+              <label>${esc(label)}<input name="${esc(name)}" type="${esc(type)}" ${type === "text" ? 'maxlength="500"' : ""} /></label>
+            `).join("")}</div>
+          </section>
+          <p id="master-plan-editor-error" class="form-error hidden" role="alert"></p>
+          <div class="master-plan-editor-actions">
+            <button type="button" id="master-plan-delete" class="danger hidden">Delete brand</button>
+            <span></span>
+            <button type="button" id="master-plan-editor-cancel" class="ghost">Cancel</button>
+            <button type="submit" class="primary">Save brand</button>
+          </div>
+        </form>
+      </dialog>` : "";
+
+    root.innerHTML = `
+      <header class="master-plan-page-heading">
+        <div><span class="eyebrow">Planning dashboard</span><h1>Publishing Plan</h1>
+          <p>Manage every brand, deadline, and request in one place.</p></div>
+        ${canEditPlan ? `<button type="button" id="master-plan-add" class="primary">Add brand</button>` : ""}
+      </header>
+      <section class="master-plan-dashboard" aria-label="Publishing Plan dashboard">
+        <div class="master-plan-metrics">
+          <button type="button" class="master-plan-metric active" data-plan-filter="all" aria-pressed="true"><span>Total brands</span><strong>${brandRows.length}</strong></button>
+          <button type="button" class="master-plan-metric" data-plan-filter="urgent" aria-pressed="false"><span>Urgent deadlines</span><strong>${Number(metrics.urgent_count || 0)}</strong></button>
+          <button type="button" class="master-plan-metric" data-plan-filter="writing" aria-pressed="false"><span>Writing / planning</span><strong>${phaseCount(/writ|planning/i)}</strong></button>
+          <button type="button" class="master-plan-metric" data-plan-filter="designing" aria-pressed="false"><span>Designing</span><strong>${phaseCount(/design|graphic/i)}</strong></button>
+          <button type="button" class="master-plan-metric" data-plan-filter="sale" aria-pressed="false"><span>Sale status set</span><strong>${Number(metrics.sale_status_count || 0)}</strong></button>
+          <button type="button" class="master-plan-metric" data-plan-filter="request" aria-pressed="false"><span>Planning requests</span><strong>${planningRequests}</strong></button>
+        </div>
+        ${(data.urgent_rows || []).length ? `
+          <aside class="master-plan-alert" role="status">
+            <div><strong>Deadlines needing attention</strong><span>Overdue or due tomorrow · select a brand to find it</span></div>
+            <ul>${data.urgent_rows.slice(0, 6).map((item) => `
+              <li><button type="button" data-plan-alert="${esc(item.brand_name)}">
+                <strong>${esc(item.brand_name)}</strong>
+                <span>${item.deadlines.map((deadline) => `${esc(deadline.phase)} · ${formatPlanDate(deadline.date, deadline.date)}`).join(" / ")}</span>
+              </button></li>
+            `).join("")}</ul>
+            ${data.urgent_rows.length > 6 ? `<small>+ ${data.urgent_rows.length - 6} more brands</small>` : ""}
+          </aside>` : ""}
+        <div class="master-plan-controls">
+          <div class="master-plan-tabs" role="group" aria-label="Filter brands">
+            <button type="button" class="active" data-plan-filter="all" aria-pressed="true">All brands</button>
+            <button type="button" data-plan-filter="urgent" aria-pressed="false">Urgent</button>
+            <button type="button" data-plan-filter="writing" aria-pressed="false">Writing / planning</button>
+            <button type="button" data-plan-filter="designing" aria-pressed="false">Designing</button>
+            <button type="button" data-plan-filter="sale" aria-pressed="false">Sale status</button>
+            <button type="button" data-plan-filter="request" aria-pressed="false">Requests</button>
+          </div>
+          <form id="master-plan-filters" class="master-plan-filters">
+            <label>Status
+              <select name="status"><option value="">All statuses</option><option value="__empty">No status</option>${statusValues.map((value) => `<option value="${esc(value)}">${esc(value)}</option>`).join("")}</select>
+            </label>
+            <label>Deadline from <input type="date" name="due_from" /></label>
+            <label>Deadline to <input type="date" name="due_to" /></label>
+            <label>Search brands and requests
+              <input type="search" name="query" placeholder="Brand, reviewer, request, or status…" />
+            </label>
+          </form>
+          <div class="master-plan-results"><strong id="master-plan-result-count">${brandRows.length} brands</strong><span>Choose a card to view all details. Updates are saved here.</span></div>
+        </div>
+        ${brandRows.length
+          ? `<div id="master-plan-brand-grid" class="master-plan-brand-grid">${brandCards}</div>
+             <p id="master-plan-empty" class="master-plan-no-results hidden">No brands match these filters.</p>`
+          : `<section class="master-plan-empty">
+               <div class="master-plan-empty-icon" aria-hidden="true">＋</div>
+               <h2>Your dashboard is ready</h2>
+               <p>${canEditPlan ? "Add your first brand below. Add and update planning data here—no spreadsheet required." : "A super admin has not added any brands yet."}</p>
+               ${canEditPlan ? `<button type="button" class="primary" data-open-plan-editor>Add your first brand</button>` : ""}
+             </section>`}
+      </section>
+      ${editor}`;
+
+    let activeFilter = "all";
+    const filterButtons = [...root.querySelectorAll("[data-plan-filter]")];
+    const cards = [...root.querySelectorAll(".master-plan-brand-card")];
+    const filterForm = $("#master-plan-filters");
+    const applyFilters = () => {
+      const status = filterForm?.elements.status.value || "";
+      const dueFrom = filterForm?.elements.due_from.value || "";
+      const dueTo = filterForm?.elements.due_to.value || "";
+      const query = (filterForm?.elements.query.value || "").trim().toLocaleLowerCase();
+      let visible = 0;
+      cards.forEach((card) => {
+        const matchesFilter = activeFilter === "all"
+          || (activeFilter === "urgent" && card.dataset.planUrgent === "yes")
+          || (activeFilter === "sale" && card.dataset.planSale === "yes")
+          || (activeFilter === "request" && card.dataset.planRequest === "yes")
+          || (activeFilter === "writing" && card.dataset.planWriting === "yes")
+          || (activeFilter === "designing" && card.dataset.planDesigning === "yes");
+        const matchesStatus = !status
+          || (status === "__empty" && !card.dataset.planStatus)
+          || card.dataset.planStatus === status;
+        const dates = card.dataset.planDates.split("|").filter(Boolean);
+        const matchesDate = (!dueFrom && !dueTo)
+          || dates.some((value) => (!dueFrom || value >= dueFrom) && (!dueTo || value <= dueTo));
+        const matches = matchesFilter && matchesStatus
+          && matchesDate
+          && (!query || card.dataset.planSearch.includes(query));
+        card.classList.toggle("hidden", !matches);
+        if (matches) visible += 1;
+      });
+      $("#master-plan-empty")?.classList.toggle("hidden", visible > 0);
+      const resultCount = $("#master-plan-result-count");
+      if (resultCount) resultCount.textContent = `${visible} ${visible === 1 ? "brand" : "brands"}`;
+    };
+    const setActiveFilter = (filter) => {
+      activeFilter = filter;
+      filterButtons.forEach((button) => {
+        const active = button.dataset.planFilter === filter;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+      });
+      applyFilters();
+    };
+    filterButtons.forEach((button) => {
+      button.addEventListener("click", () => setActiveFilter(button.dataset.planFilter));
+    });
+    filterForm?.addEventListener("submit", (event) => event.preventDefault());
+    filterForm?.elements.status.addEventListener("change", applyFilters);
+    filterForm?.elements.due_from.addEventListener("change", applyFilters);
+    filterForm?.elements.due_to.addEventListener("change", applyFilters);
+    filterForm?.elements.query.addEventListener("input", applyFilters);
+    root.querySelectorAll("[data-plan-alert]").forEach((button) => {
+      button.addEventListener("click", () => {
+        if (filterForm) filterForm.elements.query.value = button.dataset.planAlert;
+        setActiveFilter("urgent");
+        root.querySelector("#master-plan-brand-grid")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    });
+
+    const editorDialog = $("#master-plan-editor");
+    const editorForm = editorDialog?.querySelector("form");
+    let editingBrand = "";
+    const openEditor = (row = {}) => {
+      if (!editorDialog || !editorForm) return;
+      editingBrand = row.brand_name || "";
+      $("#master-plan-editor-title").textContent = editingBrand ? `Edit ${editingBrand}` : "Add a brand";
+      editorForm.elements.brand_name.value = row.brand_name || "";
+      editorForm.elements.brand_name.readOnly = Boolean(editingBrand);
+      [
+        "graphics_checked_by",
+        "sale_status",
+        "graphics_till_date_iso",
+        "planning_till_date_iso",
+        "status",
+        "planning_due_date_iso",
+        "planning_date_request",
+        "planning_request_status",
+        "graphics_due_date_iso",
+        "graphics_request_status",
+        "social_scheduling_due_date_iso",
+        "social_scheduling_issue",
+      ].forEach((name) => {
+        editorForm.elements[name].value = row[name] || "";
+      });
+      $("#master-plan-editor-error").classList.add("hidden");
+      $("#master-plan-delete")?.classList.toggle("hidden", !editingBrand);
+      editorDialog.showModal();
+      editorForm.elements.brand_name.focus();
+    };
+    const closeEditor = () => editorDialog?.close();
+    $("#master-plan-add")?.addEventListener("click", () => openEditor());
+    root.querySelectorAll("[data-open-plan-editor]").forEach((button) => {
+      button.addEventListener("click", () => openEditor());
+    });
+    $("#master-plan-editor-close")?.addEventListener("click", closeEditor);
+    $("#master-plan-editor-cancel")?.addEventListener("click", closeEditor);
+    root.querySelectorAll("[data-plan-edit]").forEach((button) => {
+      button.addEventListener("click", () => {
+        try {
+          openEditor(JSON.parse(button.dataset.planEdit));
+        } catch (error) {
+          toast(`Could not open this brand for editing: ${error.message}`);
+        }
+      });
+    });
+    editorForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const payload = Object.fromEntries(new FormData(editorForm).entries());
+      const errorBox = $("#master-plan-editor-error");
+      try {
+        await api("/api/publishing-plan/brands", json("POST", payload));
+        closeEditor();
+        toast("Brand saved.");
+        await renderPublishingPlan();
+      } catch (error) {
+        errorBox.textContent = error.message;
+        errorBox.classList.remove("hidden");
+      }
+    });
+    $("#master-plan-delete")?.addEventListener("click", async () => {
+      if (!editingBrand || !window.confirm(`Remove ${editingBrand} from the Publishing Plan?`)) return;
+      const errorBox = $("#master-plan-editor-error");
+      try {
+        await api("/api/publishing-plan/brands", json("DELETE", { brand_name: editingBrand }));
+        closeEditor();
+        toast("Brand removed from the dashboard.");
+        await renderPublishingPlan();
+      } catch (error) {
+        errorBox.textContent = error.message;
+        errorBox.classList.remove("hidden");
+      }
+    });
+  }
+
   // ── Reports ───────────────────────────────────────────────
   async function renderReports() {
     const root = $("#reports-root");
@@ -882,11 +1330,13 @@
     const start = new Date(Date.now() - 6 * 86400000);
     const iso = (d) => d.toISOString().slice(0, 10);
     root.innerHTML = `
-      <div class="ws-head"><div><span class="eyebrow">${state.isSA ? "All departments" : "Your work"}</span><h2>Reports</h2></div></div>
+      <div class="ws-head"><div><span class="eyebrow">All departments</span><h2>Reports</h2></div>
+        <button type="button" class="ghost" id="report-compact-database">Reclaim database space</button></div>
       <form id="report-form" class="ws-filters report-filter-panel">
         <label>From <input type="date" name="start" value="${iso(start)}" required /></label>
         <label>To <input type="date" name="end" value="${iso(end)}" required /></label>
         <select name="event_id" aria-label="Event"><option value="">All events</option>${events.map((event) => `<option value="${esc(event.id)}">${esc(event.title)} · ${esc(fmtDate(event.starts_at))} · ${esc((event.business_names || []).join(", "))}</option>`).join("")}</select>
+        <select name="business_id" aria-label="Brand"><option value="">All brands</option>${state.businesses.map((business) => `<option value="${esc(business.id)}">${esc(business.name)}</option>`).join("")}</select>
         <select name="department_id" aria-label="Department"><option value="">All departments</option>${state.departments.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join("")}</select>
         ${state.isSA ? `<select name="user_id" aria-label="Employee"><option value="">All employees</option>${state.members.map((m) => `<option value="${esc(m.id)}">${esc(m.display_name)}</option>`).join("")}</select>` : ""}
         <select name="task_state" aria-label="Task status">
@@ -922,6 +1372,15 @@
         const cards = [["Tasks in period", t.tasks], ["Completed", t.completed], ["Pending", t.pending], ["Overdue", t.overdue], ["Unassigned", t.unassigned], ["Completion rate", `${t.completion_rate}%`], ["Time logged", formatDuration(t.seconds)]]
           .map(([l, v]) => `<div class="summary-item"><strong>${esc(v)}</strong><span>${l}</span></div>`).join("");
         const taskRows = (rows) => rows.map((x) => `<li><a href="#" data-open-task="${esc(x.id)}">${esc(x.title)}</a> ${deptChip(x.department_id, x.department_name)} <span class="muted">${esc(fmtDate(x.deadline))}</span></li>`).join("") || `<li class="muted">None</li>`;
+        const employeeTaskRows = (tasks) => tasks.length
+          ? `<ul class="employee-report-task-list">${tasks.map((task) => `
+              <li>
+                <a href="#" data-open-task="${esc(task.id)}">${esc(task.title)}</a>
+                <span class="employee-report-task-status">${esc(STATUS_LABEL[task.status] || task.status || "Status unavailable")}</span>
+                <span class="muted">${esc(task.business_name || "General")}${task.department_name ? ` · ${esc(task.department_name)}` : ""}${task.deadline ? ` · Due ${esc(fmtDate(task.deadline))}` : ""}</span>
+                <span class="muted">${task.assigned ? "Assigned" : "Time logged"} · ${esc(formatDuration(task.seconds || 0))}</span>
+              </li>`).join("")}</ul>`
+          : `<p class="muted">No assigned tasks or logged work in this date range.</p>`;
         out.innerHTML = `
           <section class="report-section report-summary-section"><div class="report-section-heading"><div><h3>Period overview</h3><p>Tasks due and time recorded in the selected window</p></div></div><div class="report-kpis">${cards}</div></section>
           <section class="report-section"><div class="report-section-heading"><div><h3>By department</h3><p>Task progress and time by operating team</p></div></div>
@@ -930,7 +1389,7 @@
           </tbody></table></div></section>
           <section class="report-section"><div class="report-section-heading"><div><h3>By employee</h3><p>Assigned workload and recorded effort within the selected period</p></div></div>
           <div class="table-wrap"><table class="ws-table employee-report-table"><thead><tr><th>Employee</th><th>Assigned</th><th>Pending</th><th>Completed</th><th>With time logged</th><th>No time logged</th><th>Time logged</th><th>Workload by department</th></tr></thead><tbody>
-            ${r.by_employee.map((e) => `<tr><td><strong>${esc(e.user_name)}</strong></td><td>${e.assigned_tasks}</td><td>${e.open_tasks}</td><td>${e.completed_tasks}</td><td>${e.tasks_with_time}</td><td>${e.tasks_without_time}</td><td><strong>${esc(formatDuration(e.seconds))}</strong></td><td>${Object.entries(e.workload || {}).map(([k, v]) => `${esc(k)}: ${v}`).join(", ") || "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="muted">No assigned tasks or time entries in this period</td></tr>`}
+            ${r.by_employee.map((e) => `<tr><td><details class="employee-report-details"><summary><strong>${esc(e.user_name)}</strong><span>View ${e.tasks?.length || 0} tasks</span></summary>${employeeTaskRows(e.tasks || [])}</details></td><td>${e.assigned_tasks}</td><td>${e.open_tasks}</td><td>${e.completed_tasks}</td><td>${e.tasks_with_time}</td><td>${e.tasks_without_time}</td><td><strong>${esc(formatDuration(e.seconds))}</strong></td><td>${Object.entries(e.workload || {}).map(([k, v]) => `${esc(k)}: ${v}`).join(", ") || "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="muted">No assigned tasks or time entries in this period</td></tr>`}
           </tbody></table></div></section>
           <div class="report-lists"><section class="report-section"><div class="report-section-heading"><div><h3>Overdue</h3><p>Open tasks past deadline</p></div></div><ul>${taskRows(r.overdue)}</ul></section><section class="report-section"><div class="report-section-heading"><div><h3>Unassigned</h3><p>Open tasks without an owner</p></div></div><ul>${taskRows(r.unassigned)}</ul></section></div>`;
         out.querySelectorAll("[data-open-task]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); openTask(a.dataset.openTask); }));
@@ -938,6 +1397,33 @@
         out.innerHTML = `<p class="form-error">${esc(error.message)}</p>`;
       }
     };
+    const formatBytes = (value) => {
+      if (value < 1024) return `${value} B`;
+      const units = ["KB", "MB", "GB"];
+      let size = value / 1024;
+      let unit = units[0];
+      for (let index = 1; size >= 1024 && index < units.length; index += 1) {
+        size /= 1024;
+        unit = units[index];
+      }
+      return `${size.toFixed(1)} ${unit}`;
+    };
+    $("#report-compact-database")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      if (!window.confirm("Rebuild the database to reclaim unused file space? The workspace may pause briefly during this operation.")) return;
+      button.disabled = true;
+      try {
+        const result = await api("/api/admin/database/compact", json("POST", {}));
+        const reclaimed = Math.max(0, result.before_bytes - result.after_bytes);
+        toast(reclaimed
+          ? `Database optimized · ${formatBytes(reclaimed)} reclaimed.`
+          : "Database optimized · no unused space to reclaim.");
+      } catch (error) {
+        toast(`Could not optimize database: ${error.message}`);
+      } finally {
+        button.disabled = false;
+      }
+    });
     $("#report-form").addEventListener("submit", (e) => { e.preventDefault(); run(); });
     run();
   }

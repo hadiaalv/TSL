@@ -191,6 +191,15 @@ def connect() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def compact_database() -> dict[str, int]:
+    path = settings.db_path
+    before_bytes = path.stat().st_size if path.exists() else 0
+    with connect() as conn:
+        conn.execute("VACUUM")
+    after_bytes = path.stat().st_size if path.exists() else 0
+    return {"before_bytes": before_bytes, "after_bytes": after_bytes}
+
+
 def init_db() -> None:
     _backup_before_workspace_migration()
     with connect() as conn:
@@ -639,6 +648,8 @@ def _migrate_workspace(conn: sqlite3.Connection) -> None:
             event_type TEXT NOT NULL,
             previous_status TEXT,
             new_status TEXT,
+            previous_deadline TEXT,
+            new_deadline TEXT,
             comment TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
         );
@@ -692,6 +703,15 @@ def _migrate_workspace(conn: sqlite3.Connection) -> None:
             "created_by": "TEXT REFERENCES users(id)",
             "checklist_json": "TEXT NOT NULL DEFAULT '[]'",
             "links_json": "TEXT NOT NULL DEFAULT '[]'",
+            "triage_status": "TEXT NOT NULL DEFAULT 'approved'",
+            "triage_comment": "TEXT NOT NULL DEFAULT ''",
+        },
+    )
+    add_columns(
+        "task_events",
+        {
+            "previous_deadline": "TEXT",
+            "new_deadline": "TEXT",
         },
     )
     add_columns(
@@ -935,6 +955,37 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             updated_at TEXT NOT NULL,
             last_synced_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS brand_posting_plans (
+            brand_key TEXT PRIMARY KEY,
+            brand_name TEXT NOT NULL,
+            business_id TEXT REFERENCES businesses(id) ON DELETE SET NULL,
+            status TEXT NOT NULL CHECK (status IN ('active', 'closed')),
+            posting_times TEXT NOT NULL DEFAULT '{}',
+            social_links TEXT NOT NULL DEFAULT '{}',
+            no_post_days TEXT NOT NULL DEFAULT '',
+            competitors TEXT NOT NULL DEFAULT '',
+            source_spreadsheet_id TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS brand_posting_plan_settings (
+            setting_id INTEGER PRIMARY KEY CHECK (setting_id = 1),
+            rules TEXT NOT NULL DEFAULT '',
+            source_spreadsheet_id TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS master_plan_rows (
+            brand_key TEXT PRIMARY KEY,
+            brand_name TEXT NOT NULL,
+            row_json TEXT NOT NULL,
+            source_spreadsheet_id TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS master_plan_manual_rows (
+            brand_key TEXT PRIMARY KEY,
+            brand_name TEXT NOT NULL,
+            row_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_google_sheet_task_source
             ON tasks(source_ref)
             WHERE source = 'google_sheet' AND source_ref != '';
@@ -1142,6 +1193,76 @@ def update_user(user_id: str, **fields: Any) -> Optional[dict[str, Any]]:
     return get_user(user_id)
 
 
+def delete_user(user_id: str, actor_user_id: str) -> Optional[dict[str, Any]]:
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if user is None:
+            return None
+        if user_id == actor_user_id:
+            raise ValueError("Cannot delete your own account")
+        if user["role"] == "super_admin" and user["status"] == "active":
+            active_super_admins = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE role = 'super_admin' AND status = 'active'"
+            ).fetchone()[0]
+            if active_super_admins <= 1:
+                raise ValueError("At least one active super admin must remain")
+
+        conn.execute(
+            "UPDATE tasks SET owner = 'me' WHERE owner = ? COLLATE NOCASE",
+            (user["username"],),
+        )
+        tables = [
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        ]
+        for table in tables:
+            if table == "users":
+                continue
+            quoted_table = '"' + table.replace('"', '""') + '"'
+            foreign_keys = conn.execute(
+                f"PRAGMA foreign_key_list({quoted_table})"
+            ).fetchall()
+            user_columns = [
+                fk["from"]
+                for fk in foreign_keys
+                if fk["table"] == "users"
+            ]
+            if not user_columns:
+                continue
+            columns = {
+                row["name"]: row
+                for row in conn.execute(f"PRAGMA table_info({quoted_table})").fetchall()
+            }
+            nullable = [
+                column
+                for column in user_columns
+                if not columns[column]["notnull"] and not columns[column]["pk"]
+            ]
+            required = [column for column in user_columns if column not in nullable]
+            for column in nullable:
+                quoted_column = '"' + column.replace('"', '""') + '"'
+                conn.execute(
+                    f"UPDATE {quoted_table} SET {quoted_column} = NULL "
+                    f"WHERE {quoted_column} = ?",
+                    (user_id,),
+                )
+            if required:
+                where = " OR ".join(
+                    '"' + column.replace('"', '""') + '" = ?'
+                    for column in required
+                )
+                conn.execute(
+                    f"DELETE FROM {quoted_table} WHERE {where}",
+                    (user_id,) * len(required),
+                )
+
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        return dict(user)
+
+
 def ensure_bootstrap_admin(username: str, password: str, password_hasher) -> Optional[dict[str, Any]]:
     """Create the first super_admin from .env when the users table is empty."""
     if not username or not password:
@@ -1302,6 +1423,24 @@ def get_google_token(user_id: str) -> Optional[dict[str, Any]]:
     except json.JSONDecodeError:
         data["scopes"] = []
     return data
+
+
+def get_google_token_summary(user_id: str) -> Optional[dict[str, Any]]:
+    """Return non-secret Google connection details without decrypting credentials."""
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                CASE WHEN token IS NOT NULL AND token != '' THEN 1 ELSE 0 END AS connected,
+                email, last_email_pull_at, last_calendar_pull_at,
+                last_email_count, last_calendar_count, last_drive_pull_at,
+                last_drive_count
+            FROM google_tokens
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+    return row_to_dict(row)
 
 
 def record_google_drive_sync(
@@ -1531,6 +1670,75 @@ def get_business(business_id: str) -> Optional[dict[str, Any]]:
         return row_to_dict(
             conn.execute("SELECT * FROM businesses WHERE id = ?", (business_id,)).fetchone()
         )
+
+
+def delete_business(business_id: str) -> Optional[dict[str, Any]]:
+    with connect() as conn:
+        business = conn.execute(
+            "SELECT * FROM businesses WHERE id = ?", (business_id,)
+        ).fetchone()
+        if not business:
+            return None
+
+        task_ids = "SELECT id FROM tasks WHERE business_id = ?"
+        conn.execute(
+            f"DELETE FROM approvals WHERE task_id IN ({task_ids})",
+            (business_id,),
+        )
+        conn.execute(
+            f"DELETE FROM task_comments WHERE task_id IN ({task_ids})",
+            (business_id,),
+        )
+        conn.execute(
+            f"DELETE FROM notifications WHERE source_id IN ({task_ids})",
+            (business_id,),
+        )
+        conn.execute(
+            """
+            DELETE FROM notifications
+            WHERE notification_type IN ('event', 'event_update')
+              AND source_id IN (
+                  SELECT id FROM workspace_events WHERE business_id = ?
+              )
+            """,
+            (business_id,),
+        )
+        conn.execute("DELETE FROM tasks WHERE business_id = ?", (business_id,))
+
+        conn.execute("DELETE FROM approvals WHERE business_id = ?", (business_id,))
+        brand_key = " ".join(str(business["name"]).casefold().split())
+        for table in (
+            "brand_links",
+            "knowledge_notes",
+            "email_signals",
+            "google_drive_brand_sync",
+            "google_drive_sources",
+        ):
+            conn.execute(f"DELETE FROM {table} WHERE business_id = ?", (business_id,))
+        conn.execute(
+            "DELETE FROM brand_posting_plans WHERE brand_key = ? OR business_id = ?",
+            (brand_key, business_id),
+        )
+
+        deleted_plan_row = {
+            "brand_name": business["name"],
+            "_deleted": True,
+            "manual_entry": True,
+        }
+        conn.execute("DELETE FROM master_plan_rows WHERE brand_key = ?", (brand_key,))
+        conn.execute(
+            """
+            INSERT INTO master_plan_manual_rows (brand_key, brand_name, row_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(brand_key) DO UPDATE SET
+                brand_name = excluded.brand_name,
+                row_json = excluded.row_json,
+                updated_at = excluded.updated_at
+            """,
+            (brand_key, business["name"], json.dumps(deleted_plan_row), _now()),
+        )
+        conn.execute("DELETE FROM businesses WHERE id = ?", (business_id,))
+        return dict(business)
 
 
 def get_business_by_slug(slug: str) -> Optional[dict[str, Any]]:
@@ -2261,6 +2469,7 @@ def create_task(
     links: Optional[list[dict[str, Any]]] = None,
     requires_approval: bool = False,
     approver_user_id: Optional[str] = None,
+    triage_status: str = "approved",
 ) -> dict[str, Any]:
     """Insert a task. `owner` is a legacy username; a matching user becomes the assignee."""
     tid = _uid()
@@ -2278,8 +2487,8 @@ def create_task(
             INSERT INTO tasks (
                 id, business_id, title, category, owner, priority, deadline, status,
                 next_follow_up, waiting_on, notes, source, source_ref, created_at, updated_at,
-                department_id, created_by, checklist_json, links_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                department_id, created_by, checklist_json, links_json, triage_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tid,
@@ -2301,6 +2510,7 @@ def create_task(
                 actor_user_id,
                 json.dumps(checklist or []),
                 json.dumps(links or []),
+                triage_status,
             ),
         )
         for user_id in ids:
@@ -2333,6 +2543,15 @@ def create_task(
             """,
             (_uid(), tid, actor_user_id, status, now),
         )
+        if triage_status == "pending":
+            conn.execute(
+                """
+                INSERT INTO task_events
+                    (id, task_id, actor_user_id, event_type, comment, created_at)
+                VALUES (?, ?, ?, 'triage_requested', 'Employee task request submitted', ?)
+                """,
+                (_uid(), tid, actor_user_id, now),
+            )
     task = get_task(tid)
     if task and task["status"] in TIMER_STATUSES:
         start_task_timer(task, actor_user_id)
@@ -2389,9 +2608,23 @@ _TASK_SELECT = """
 """
 
 
-def _visibility_clause(_viewer: Optional[dict[str, Any]]) -> tuple[str, list[Any]]:
-    """All workspace roles can read tasks; API handlers enforce role-specific writes."""
-    return "", []
+def _visibility_clause(viewer: Optional[dict[str, Any]]) -> tuple[str, list[Any]]:
+    if viewer is None or viewer.get("role") == "super_admin":
+        return "", []
+    user_id = str(viewer["id"])
+    assigned = (
+        "EXISTS (SELECT 1 FROM task_assignees visible_assignee "
+        "WHERE visible_assignee.task_id = t.id AND visible_assignee.user_id = ?)"
+    )
+    if viewer.get("role") == "admin":
+        return (
+            f"(t.department_id IN (SELECT department_id FROM department_members "
+            f"WHERE user_id = ?) OR {assigned})",
+            [user_id, user_id],
+        )
+    if viewer.get("role") == "operator":
+        return f"(t.created_by = ? OR {assigned})", [user_id, user_id]
+    return "0 = 1", []
 
 
 def _time_visibility_clause(viewer: Optional[dict[str, Any]]) -> tuple[str, list[Any]]:
@@ -2856,6 +3089,200 @@ def record_google_sheet_sync() -> None:
         )
 
 
+def sync_brand_posting_plans(
+    plans: list[dict[str, Any]],
+    rules: str,
+    spreadsheet_id: str,
+    business_ids_by_name: dict[str, str],
+) -> dict[str, int]:
+    now = _now()
+    created = 0
+    updated = 0
+    with connect() as conn:
+        for plan in plans:
+            brand_name = str(plan["brand_name"]).strip()
+            brand_key = " ".join(brand_name.casefold().split())
+            existing = conn.execute(
+                "SELECT 1 FROM brand_posting_plans WHERE brand_key = ?",
+                (brand_key,),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO brand_posting_plans (
+                    brand_key, brand_name, business_id, status, posting_times,
+                    social_links, no_post_days, competitors, source_spreadsheet_id,
+                    updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(brand_key) DO UPDATE SET
+                    brand_name = excluded.brand_name,
+                    business_id = excluded.business_id,
+                    status = excluded.status,
+                    posting_times = excluded.posting_times,
+                    social_links = excluded.social_links,
+                    no_post_days = excluded.no_post_days,
+                    competitors = excluded.competitors,
+                    source_spreadsheet_id = excluded.source_spreadsheet_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    brand_key,
+                    brand_name,
+                    business_ids_by_name.get(brand_key),
+                    str(plan["status"]),
+                    json.dumps(plan["posting_times"], ensure_ascii=False),
+                    json.dumps(plan["social_links"], ensure_ascii=False),
+                    str(plan.get("no_post_days") or ""),
+                    str(plan.get("competitors") or ""),
+                    spreadsheet_id,
+                    now,
+                ),
+            )
+            if existing:
+                updated += 1
+            else:
+                created += 1
+
+        conn.execute(
+            """
+            INSERT INTO brand_posting_plan_settings
+                (setting_id, rules, source_spreadsheet_id, updated_at)
+            VALUES (1, ?, ?, ?)
+            ON CONFLICT(setting_id) DO UPDATE SET
+                rules = excluded.rules,
+                source_spreadsheet_id = excluded.source_spreadsheet_id,
+                updated_at = excluded.updated_at
+            """,
+            (rules, spreadsheet_id, now),
+        )
+    return {"created": created, "updated": updated}
+
+
+def list_brand_posting_plans(status: Optional[str] = None) -> list[dict[str, Any]]:
+    query = """
+        SELECT plan.*, business.name AS business_name
+        FROM brand_posting_plans AS plan
+        LEFT JOIN businesses AS business ON business.id = plan.business_id
+    """
+    params: list[Any] = []
+    if status:
+        query += " WHERE plan.status = ?"
+        params.append(status)
+    query += " ORDER BY CASE plan.status WHEN 'active' THEN 0 ELSE 1 END, plan.brand_name COLLATE NOCASE"
+    with connect() as conn:
+        rows = conn.execute(query, params).fetchall()
+    plans = []
+    for row in rows:
+        item = dict(row)
+        item["posting_times"] = json.loads(item["posting_times"])
+        item["social_links"] = json.loads(item["social_links"])
+        plans.append(item)
+    return plans
+
+
+def brand_posting_plan_settings() -> dict[str, Optional[str]]:
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT rules, source_spreadsheet_id, updated_at
+            FROM brand_posting_plan_settings
+            WHERE setting_id = 1
+            """
+        ).fetchone()
+    return (
+        {
+            "rules": row["rules"],
+            "source_spreadsheet_id": row["source_spreadsheet_id"],
+            "updated_at": row["updated_at"],
+        }
+        if row
+        else {"rules": "", "source_spreadsheet_id": None, "updated_at": None}
+    )
+
+
+def sync_master_plan_rows(
+    rows: list[dict[str, Any]],
+    spreadsheet_id: str,
+) -> int:
+    now = _now()
+    with connect() as conn:
+        for row in rows:
+            brand_name = str(row["brand_name"]).strip()
+            brand_key = " ".join(brand_name.casefold().split())
+            conn.execute(
+                """
+                INSERT INTO master_plan_rows (
+                    brand_key, brand_name, row_json, source_spreadsheet_id, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(brand_key) DO UPDATE SET
+                    brand_name = excluded.brand_name,
+                    row_json = excluded.row_json,
+                    source_spreadsheet_id = excluded.source_spreadsheet_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    brand_key,
+                    brand_name,
+                    json.dumps(row, ensure_ascii=False),
+                    spreadsheet_id,
+                    now,
+                ),
+            )
+    return len(rows)
+
+
+def list_master_plan_rows() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT row_json FROM master_plan_rows ORDER BY brand_name COLLATE NOCASE"
+        ).fetchall()
+    return [json.loads(row["row_json"]) for row in rows]
+
+
+def upsert_master_plan_manual_row(row: dict[str, Any]) -> None:
+    brand_name = str(row["brand_name"]).strip()
+    brand_key = " ".join(brand_name.casefold().split())
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO master_plan_manual_rows (brand_key, brand_name, row_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(brand_key) DO UPDATE SET
+                brand_name = excluded.brand_name,
+                row_json = excluded.row_json,
+                updated_at = excluded.updated_at
+            """,
+            (brand_key, brand_name, json.dumps(row, ensure_ascii=False), _now()),
+        )
+
+
+def delete_master_plan_row(brand_name: str) -> None:
+    brand_name = brand_name.strip()
+    brand_key = " ".join(brand_name.casefold().split())
+    row = {"brand_name": brand_name, "_deleted": True, "manual_entry": True}
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO master_plan_manual_rows (brand_key, brand_name, row_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(brand_key) DO UPDATE SET
+                brand_name = excluded.brand_name,
+                row_json = excluded.row_json,
+                updated_at = excluded.updated_at
+            """,
+            (brand_key, brand_name, json.dumps(row, ensure_ascii=False), _now()),
+        )
+
+
+def list_master_plan_manual_rows() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT row_json FROM master_plan_manual_rows ORDER BY brand_name COLLATE NOCASE"
+        ).fetchall()
+    return [json.loads(row["row_json"]) for row in rows]
+
+
 def import_google_sheet_task(
     *,
     source_ref: str,
@@ -3108,7 +3535,8 @@ def update_task(
         if legacy_owner:
             assignee_ids = [legacy_owner["id"]]
     updates.pop("owner", None)
-    previous = get_task(task_id) if ({"status", "priority"} & set(updates)) else None
+    deadline_change_reason = str(fields.get("deadline_change_reason") or "").strip()
+    previous = get_task(task_id) if ({"status", "priority", "deadline"} & set(updates)) else None
     if updates:
         updates["updated_at"] = _now()
         cols = ", ".join(f"{k} = ?" for k in updates)
@@ -3120,6 +3548,25 @@ def update_task(
         set_task_assignees(task_id, [], actor_user_id)
     task = get_task(task_id)
     if previous and task:
+        if previous.get("deadline") != task.get("deadline"):
+            with connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO task_events
+                        (id, task_id, actor_user_id, event_type, previous_deadline,
+                         new_deadline, comment, created_at)
+                    VALUES (?, ?, ?, 'deadline_changed', ?, ?, ?, ?)
+                    """,
+                    (
+                        _uid(),
+                        task_id,
+                        actor_user_id,
+                        previous.get("deadline"),
+                        task.get("deadline"),
+                        deadline_change_reason,
+                        _now(),
+                    ),
+                )
         if previous.get("priority") != task.get("priority"):
             with connect() as conn:
                 conn.execute(
@@ -3156,6 +3603,65 @@ def update_task(
         elif was_running and not is_running:
             stop_task_timers(task_id)
     return get_task(task_id) if task else task
+
+
+def delete_task(task_id: str) -> bool:
+    with connect() as conn:
+        cursor = conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,))
+        if not cursor.fetchone():
+            return False
+        conn.execute("DELETE FROM notifications WHERE source_id = ?", (task_id,))
+        conn.execute("DELETE FROM approvals WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        return True
+
+
+def resolve_task_triage(
+    task_id: str,
+    actor_user_id: str,
+    *,
+    action: str,
+    comment: str = "",
+) -> Optional[dict[str, Any]]:
+    if action not in ("approve", "reject"):
+        raise ValueError("Invalid task triage action")
+    now = _now()
+    with connect() as conn:
+        task = conn.execute(
+            "SELECT triage_status, status FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if not task:
+            return None
+        if task["triage_status"] != "pending":
+            raise ValueError("Task request has already been reviewed")
+        status = "approved" if action == "approve" else "rejected"
+        task_status = task["status"] if action == "approve" else "cancelled"
+        conn.execute(
+            """
+            UPDATE tasks
+            SET triage_status = ?, triage_comment = ?, status = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (status, comment.strip(), task_status, now, task_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO task_events
+                (id, task_id, actor_user_id, event_type, comment, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                _uid(),
+                task_id,
+                actor_user_id,
+                f"triage_{status}",
+                comment.strip(),
+                now,
+            ),
+        )
+    return get_task(task_id)
 
 
 def acknowledge_task(task_id: str, user_id: str) -> Optional[dict[str, Any]]:
@@ -3483,7 +3989,7 @@ def notify_super_admins(
     target_url: str = "/admin",
 ) -> int:
     """Notify active super admins about approval and administration events."""
-    if event_type not in ("approval", "admin"):
+    if event_type not in ("approval", "admin", "task_request"):
         raise ValueError("Unsupported super-admin notification type")
     now = _now()
     notification_source = source_id or _uid()
@@ -3532,7 +4038,7 @@ def notify_user(
     if event_type not in (
         "approval", "admin", "priority", "acknowledgement",
         "task_update", "deadline", "announcement", "event", "event_update",
-        "task_reminder",
+        "task_reminder", "task_request",
     ):
         raise ValueError("Unsupported user notification type")
     with connect() as conn:
@@ -4081,7 +4587,7 @@ def list_notifications(
 ) -> list[dict[str, Any]]:
     clauses = [
         "n.recipient_user_id = ?",
-        "n.notification_type IN ('assignment', 'review', 'comment', 'mention', 'approval', 'admin', 'slack', "
+        "n.notification_type IN ('assignment', 'review', 'comment', 'mention', 'approval', 'admin', 'slack', 'task_request', "
         "'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement', "
         "'event', 'event_update', 'task_reminder')",
     ]
@@ -4132,7 +4638,7 @@ def count_unread_notifications(user_id: str) -> int:
             WHERE recipient_user_id = ?
               AND notification_type IN (
                   'assignment', 'review', 'comment', 'mention', 'approval', 'admin', 'slack',
-                  'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement',
+                  'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement', 'task_request',
                   'event', 'event_update', 'task_reminder'
               )
               AND read_at IS NULL
@@ -4151,7 +4657,7 @@ def count_unread_notifications_by_type(user_id: str) -> dict[str, int]:
             WHERE recipient_user_id = ? AND read_at IS NULL
               AND notification_type IN (
                   'assignment', 'review', 'comment', 'mention', 'approval', 'admin', 'slack',
-                  'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement',
+                  'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement', 'task_request',
                   'event', 'event_update', 'task_reminder'
               )
             GROUP BY notification_type
@@ -4593,6 +5099,7 @@ def reports_overview(
         priority=priority,
         viewer=viewer,
     )
+    timed_tasks = {task["task_id"]: task for task in time["tasks"]}
     visible_ids = {t["id"] for t in tasks}
     entries = [
         e for e in time["entries"]
@@ -4624,36 +5131,52 @@ def reports_overview(
     by_emp: dict[str, dict[str, Any]] = {}
     workload: dict[str, dict[str, int]] = {}
     seconds_by_user_task: dict[str, dict[str, int]] = {}
-    for e in entries:
-        dept_bucket(e.get("department_id"), e.get("department_name") or "")["seconds"] += e["seconds"]
-        emp = by_emp.setdefault(
-            e["user_id"], {
-                "user_id": e["user_id"],
-                "user_name": e["user_name"],
+    employee_tasks: dict[str, dict[str, dict[str, Any]]] = {}
+
+    def employee_bucket(user_id: str, user_name: str) -> dict[str, Any]:
+        return by_emp.setdefault(
+            user_id,
+            {
+                "user_id": user_id,
+                "user_name": user_name,
                 "seconds": 0,
                 "assigned_tasks": 0,
                 "open_tasks": 0,
                 "completed_tasks": 0,
                 "tasks_with_time": 0,
                 "tasks_without_time": 0,
-            }
+            },
         )
+
+    for e in entries:
+        dept_bucket(e.get("department_id"), e.get("department_name") or "")["seconds"] += e["seconds"]
+        emp = employee_bucket(e["user_id"], e["user_name"])
         emp["seconds"] += e["seconds"]
         task_seconds = seconds_by_user_task.setdefault(e["user_id"], {})
         task_seconds[e["task_id"]] = task_seconds.get(e["task_id"], 0) + e["seconds"]
+        details = employee_tasks.setdefault(e["user_id"], {})
+        detail = details.setdefault(
+            e["task_id"],
+            {
+                "id": e["task_id"],
+                "title": e["task_title"],
+                "business_name": e["business_name"],
+                "status": timed_tasks.get(e["task_id"], {}).get("task_status", ""),
+                "deadline": "",
+                "department_name": (
+                    e.get("department_name")
+                    or timed_tasks.get(e["task_id"], {}).get("department_name")
+                    or ""
+                ),
+                "assigned": False,
+                "seconds": 0,
+            },
+        )
+        detail["seconds"] += e["seconds"]
     for t in tasks:
         for a in t.get("assignees", []):
-            emp = by_emp.setdefault(
-                a["id"], {
-                    "user_id": a["id"],
-                    "user_name": a.get("display_name") or a.get("username"),
-                    "seconds": 0,
-                    "assigned_tasks": 0,
-                    "open_tasks": 0,
-                    "completed_tasks": 0,
-                    "tasks_with_time": 0,
-                    "tasks_without_time": 0,
-                }
+            emp = employee_bucket(
+                a["id"], a.get("display_name") or a.get("username") or "Employee"
             )
             emp["assigned_tasks"] += 1
             emp["completed_tasks" if t["status"] in CLOSED_STATUSES else "open_tasks"] += 1
@@ -4665,8 +5188,30 @@ def reports_overview(
                 key = t.get("department_name") or "Uncategorized"
                 workload.setdefault(a["id"], {})
                 workload[a["id"]][key] = workload[a["id"]].get(key, 0) + 1
+            details = employee_tasks.setdefault(a["id"], {})
+            detail = details.setdefault(
+                t["id"],
+                {
+                    "id": t["id"],
+                    "title": t["title"],
+                    "business_name": t.get("business_name") or "General",
+                    "status": t["status"],
+                    "deadline": t.get("deadline") or "",
+                    "department_name": t.get("department_name") or "",
+                    "assigned": True,
+                    "seconds": seconds_by_user_task.get(a["id"], {}).get(t["id"], 0),
+                },
+            )
+            detail["assigned"] = True
+            detail["status"] = t["status"]
+            detail["deadline"] = t.get("deadline") or ""
+            detail["department_name"] = t.get("department_name") or ""
     for emp in by_emp.values():
         emp["workload"] = workload.get(emp["user_id"], {})
+        emp["tasks"] = sorted(
+            employee_tasks.get(emp["user_id"], {}).values(),
+            key=lambda task: (task["status"] in CLOSED_STATUSES, task["deadline"] or "9999", task["title"].casefold()),
+        )
     departments = list(by_dept.values())
     for b in departments:
         b["completion_rate"] = round(100 * b["completed"] / b["total"]) if b["total"] else 0

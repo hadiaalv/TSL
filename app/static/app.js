@@ -20,6 +20,7 @@ let notificationSoundEnabled = false;
 let notificationAudioReady = false;
 let notificationRefreshPromise = null;
 let notificationPollTimer = null;
+let actionToastTimer = null;
 let upcomingEventsCache = [];
 let brandWorkloadCache = [];
 
@@ -31,6 +32,7 @@ const NOTIFICATION_POLL_INTERVAL_MS = 10_000;
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   const isFormData = opts.body instanceof FormData;
+  const method = String(opts.method || "GET").toUpperCase();
   if (!isFormData && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";
   }
@@ -46,6 +48,9 @@ async function api(path, opts = {}) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || data.message || res.statusText);
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+    showActionToast("Action completed successfully");
+  }
   return data;
 }
 
@@ -95,6 +100,27 @@ function logoMarkup(brand, cls = "brand-logo") {
   return `<span class="${cls} is-fallback" aria-label="${esc(brand.name)} logo fallback">${esc(brandInitials(brand.name))}</span>`;
 }
 
+function showActionToast(message, kind = "success") {
+  let toast = $("#action-feedback");
+  if (!toast) {
+    toast = document.createElement("div");
+    toast.id = "action-feedback";
+    toast.className = "action-feedback";
+    toast.setAttribute("role", "status");
+    toast.setAttribute("aria-live", "polite");
+    document.body.append(toast);
+  }
+  toast.className = `action-feedback ${kind === "error" ? "is-error" : "is-success"}`;
+  toast.textContent = `${kind === "error" ? "!" : "✓"} ${message}`;
+  toast.classList.add("is-visible");
+  window.clearTimeout(actionToastTimer);
+  actionToastTimer = window.setTimeout(() => {
+    toast.classList.remove("is-visible");
+  }, 3200);
+}
+
+window.showActionToast = showActionToast;
+
 function dateTimeLocalNowPlus(hours = 1) {
   const date = new Date(Date.now() + hours * 3600 * 1000);
   date.setSeconds(0, 0);
@@ -103,9 +129,17 @@ function dateTimeLocalNowPlus(hours = 1) {
   return local.toISOString().slice(0, 16);
 }
 
-function setStatus(message) {
+function setStatus(message, kind) {
   const el = $("#status");
-  if (el) el.textContent = message || "";
+  if (!el) return;
+  el.textContent = message || "";
+  el.classList.remove("status-success", "status-error");
+  if (!message) return;
+  const errorMessage = kind === "error"
+    || /\b(could not|error|failed|failure|unauthorized)\b/i.test(String(message).trim());
+  el.classList.add(errorMessage ? "status-error" : "status-success");
+  el.setAttribute("role", errorMessage ? "alert" : "status");
+  el.setAttribute("aria-live", "polite");
 }
 
 function setPullMessage(message) {
@@ -175,6 +209,7 @@ const PAGES = {
   home: "Dashboard", brands: "Brands", work: "Open Work", timelog: "Time Logs", attendance: "Office Timer", calendar: "Calendar",
   ai: "AI Assistant", chat: "Team Chat", approvals: "Approvals", integrations: "Settings",
   profile: "Profile Settings", workspace: "Tasks", notifications: "Notifications", announcements: "Announcements", reports: "Reports", deptmgmt: "Department Management",
+  "publishing-plan": "Publishing Plan",
 };
 
 function formatDuration(totalSeconds) {
@@ -225,7 +260,7 @@ function routeAllowedForRole(route) {
   if (route.view === "brand") {
     return businessesCache.some((business) => business.id === route.businessId);
   }
-  return ["home", "brands", "work", "timelog", "attendance", "calendar", "notifications", "announcements", "profile"].includes(route.view);
+  return ["home", "brands", "work", "timelog", "attendance", "calendar", "notifications", "announcements", "profile", "publishing-plan"].includes(route.view);
 }
 
 function setRoute(route, { replace = false } = {}) {
@@ -249,6 +284,8 @@ function applyRouteView(route) {
   const crumb = $("#breadcrumb-current");
   if (crumb) crumb.textContent = route.view === "home" ? "Dashboard" : (title?.textContent || "");
   $("#home-welcome")?.classList.toggle("hidden", route.view !== "home");
+  $("#notification-panel")?.classList.add("hidden");
+  $("#notification-toggle")?.setAttribute("aria-expanded", "false");
   document.body.classList.remove("mobile-sidebar-open");
   window.scrollTo(0, 0);
 }
@@ -1234,19 +1271,36 @@ function populateBrandSelects() {
   const options = businessesCache
     .map((business) => `<option value="${esc(business.id)}">${esc(business.name)}</option>`)
     .join("");
-  const eventSelect = $("#event-brands");
+  const eventBrands = $("#event-brands");
   const taskSelect = $("#quick-task-brand");
-  if (eventSelect) eventSelect.innerHTML = options;
+  if (eventBrands) {
+    eventBrands.innerHTML = businessesCache.length
+      ? businessesCache.map((business) => `
+        <label class="event-brand-option">
+          <input type="checkbox" value="${esc(business.id)}" />
+          <span>${esc(business.name)}</span>
+        </label>
+      `).join("")
+      : '<p class="event-brand-empty">No active brands are available.</p>';
+  }
   if (taskSelect) taskSelect.innerHTML = options;
 }
 
 function openEventModal(defaultBusinessId = "", eventData = null) {
   populateBrandSelects();
-  const select = $("#event-brands");
-  const selectedIds = new Set(eventData?.business_ids || (defaultBusinessId ? [defaultBusinessId] : []));
-  if (select) {
-    [...select.options].forEach((option) => {
-      option.selected = selectedIds.has(option.value);
+  const selectedIds = new Set(
+    eventData?.business_ids?.length
+      ? eventData.business_ids
+      : eventData?.business_id
+        ? [eventData.business_id]
+        : defaultBusinessId
+          ? [defaultBusinessId]
+          : [],
+  );
+  const eventBrands = $("#event-brands");
+  if (eventBrands) {
+    eventBrands.querySelectorAll('input[type="checkbox"]').forEach((checkbox) => {
+      checkbox.checked = selectedIds.has(checkbox.value);
     });
   }
   const localDate = (value) => {
@@ -1445,6 +1499,9 @@ function formatGoogleSheetImportResult(result) {
     `Tasks: ${result.created_tasks} created, ${result.unchanged_tasks} unchanged, ${result.conflicting_tasks} conflicts`,
     `events: ${result.created_events} created, ${result.unchanged_events} unchanged, ${result.conflicting_events} conflicts`,
   ];
+  parts.push(result.posting_plan_available
+    ? `posting plans: ${result.posting_plans_created} created, ${result.posting_plans_updated} updated`
+    : "posting-plan tab not found; existing posting plans were left unchanged");
   if (result.unmatched_brands.length) {
     parts.push(`unmatched brands: ${result.unmatched_brands.join(", ")}`);
   }
@@ -1533,8 +1590,9 @@ async function refreshNotificationCenter() {
   }
   const list = $("#notification-list");
   if (!list) return data;
-  list.innerHTML = items.length
-    ? items.map((item) => `<article class="notification-item ${item.read_at ? "" : "unread"}" data-id="${esc(item.id)}" data-url="${esc(item.target_url || "")}">
+  const recentItems = items.slice(0, 5);
+  list.innerHTML = recentItems.length
+    ? recentItems.map((item) => `<article class="notification-item ${item.read_at ? "" : "unread"}" data-id="${esc(item.id)}" data-url="${esc(item.target_url || "")}">
         <button type="button">
           <p>${esc(item.title)}</p>
           ${item.body ? `<p class="muted">${esc(item.body)}</p>` : ""}
@@ -1542,6 +1600,7 @@ async function refreshNotificationCenter() {
         </button>
       </article>`).join("")
     : `<p class="muted">No notifications.</p>`;
+  $("#notification-view-all")?.classList.toggle("hidden", items.length === 0);
   list.querySelectorAll(".notification-item button").forEach((button) => {
     button.addEventListener("click", async () => {
       const item = button.closest(".notification-item");
@@ -1930,6 +1989,25 @@ function attachGlobalHandlers() {
     $("#board-edit-form").classList.toggle("hidden");
   });
 
+  $("#delete-brand")?.addEventListener("click", async (event) => {
+    if (!activeBoard) return;
+    const business = activeBoard;
+    if (!window.confirm(`Permanently delete "${business.name}", all its tasks and related comments, approvals, events, links, notes, and planning data? This cannot be undone.`)) return;
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await api(`/api/businesses/${encodeURIComponent(business.id)}`, { method: "DELETE" });
+      activeBoard = null;
+      setRoute("brands");
+      await refreshAll();
+      setStatus(`Brand "${business.name}" and its related records were permanently deleted.`);
+    } catch (error) {
+      setStatus(`Could not delete brand: ${error.message}`);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
   $("#board-edit-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!activeBoard) return;
@@ -2024,7 +2102,11 @@ function attachGlobalHandlers() {
     save.textContent = eventId ? "Saving…" : "Scheduling…";
     $("#event-form-error").textContent = "";
     try {
-      const businessIds = [...$("#event-brands").selectedOptions].map((option) => option.value);
+      const businessIds = [...$("#event-brands").querySelectorAll('input[type="checkbox"]:checked')]
+        .map((checkbox) => checkbox.value);
+      if (!businessIds.length) {
+        throw new Error("Choose at least one participating brand.");
+      }
       await api(eventId ? `/api/events/${encodeURIComponent(eventId)}` : "/api/events", {
         method: eventId ? "PATCH" : "POST",
         body: JSON.stringify({
@@ -2263,7 +2345,7 @@ function attachGlobalHandlers() {
     }
     setGoogleSheetButtonsDisabled(true);
     if (status) {
-      status.textContent = "Saving URL and importing structured milestones…";
+      status.textContent = "Saving URL and syncing milestones and posting plans…";
       status.className = "muted google-status";
     }
     try {
@@ -2643,7 +2725,7 @@ async function initSlackView() {
     app.classList.add("hidden");
     connect.classList.remove("hidden");
     connect.innerHTML = st.configured
-      ? `<h3>Connect your Slack</h3><p class="muted">Sign in with Slack once to read and send messages here. Your connection is private to you.</p><a class="btn-connect" href="/api/slack/auth">Connect Slack</a>`
+      ? `${st.connection_error ? `<p class="form-error">${esc(st.connection_error)}</p>` : ""}<h3>${st.connection_error ? "Reconnect your Slack" : "Connect your Slack"}</h3><p class="muted">Sign in with Slack once to read and send messages here. Your connection is private to you.</p><a class="btn-connect" href="/api/slack/auth">${st.connection_error ? "Reconnect Slack" : "Connect Slack"}</a>`
       : `<h3>Slack isn't set up yet</h3><p class="muted">An admin needs to add <code>SLACK_CLIENT_ID</code> and <code>SLACK_CLIENT_SECRET</code> to the server <code>.env</code> (see README), then restart.</p>`;
     return;
   }
@@ -3014,7 +3096,12 @@ async function initialize() {
   await refreshSession();
   startNotificationPolling();
   window.TSLAttendance?.start();
-  await refreshAll();
+  try {
+    await refreshAll();
+  } catch (error) {
+    console.error("Initial workspace data refresh failed:", error);
+    setStatus(`Some workspace data could not be loaded: ${error.message}`);
+  }
   await applyRoute();
 
   if (new URLSearchParams(location.search).get("google") === "connected") {

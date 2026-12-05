@@ -729,6 +729,9 @@ a.kpi:hover { transform: translateY(-2px); }
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
+.employee-report-table td:first-child { min-width: 240px; vertical-align: top; }
+.employee-report-details[open] { min-width: 310px; }
+.employee-report-task-list .muted { color: #64748b; font-size: .74rem; }
 .report-lists .report-section { min-width: 0; }
 .report-lists ul { margin: 0; }
 

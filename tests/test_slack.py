@@ -41,6 +41,35 @@ class SlackTests(unittest.TestCase):
             slack.disconnect("u1")
         self.assertFalse(slack.status("u1")["connected"])
 
+    def test_status_explains_when_saved_token_cannot_be_decrypted(self):
+        error = RuntimeError(
+            "Stored Google credentials cannot be decrypted. Restore the original AUTH_SECRET."
+        )
+        with mock.patch.object(db, "get_slack_token", side_effect=error):
+            status = slack.status("u1")
+
+        self.assertFalse(status["connected"])
+        self.assertIn("original AUTH_SECRET", status["connection_error"])
+
+    def test_slack_requests_use_saved_bearer_token(self):
+        response = mock.Mock()
+        response.json.return_value = {"ok": True}
+        for is_post in (False, True):
+            method = "post" if is_post else "get"
+            with self.subTest(method=method):
+                with mock.patch.object(slack.httpx, method, return_value=response) as send:
+                    result = slack._call(
+                        "chat.postMessage" if is_post else "auth.test",
+                        "xoxp-test-token",
+                        post=is_post,
+                    )
+
+                self.assertEqual(result, {"ok": True})
+                self.assertEqual(
+                    send.call_args.kwargs["headers"]["Authorization"],
+                    "Bearer xoxp-test-token",
+                )
+
     def test_messages_marked_mine(self):
         db.save_slack_token("u1", "xoxp", "U123")
         fake = {"messages": [{"ts": "1", "text": "hi", "user": "U123"}]}

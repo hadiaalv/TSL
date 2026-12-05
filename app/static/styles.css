@@ -17,6 +17,16 @@
 
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
+.action-feedback {
+  position: fixed; z-index: 9999; top: 18px; right: 20px; display: flex; align-items: center;
+  gap: 9px; max-width: min(420px, calc(100vw - 32px)); padding: 12px 16px;
+  border: 1px solid #86efac; border-radius: 11px; background: #f0fdf4; color: #166534;
+  box-shadow: 0 10px 32px rgb(15 23 42 / 18%); font: 650 .84rem var(--font);
+  opacity: 0; pointer-events: none; transform: translateY(-8px);
+  transition: opacity .16s ease, transform .16s ease;
+}
+.action-feedback.is-visible { opacity: 1; transform: translateY(0); }
+.action-feedback.is-error { border-color: #fca5a5; background: #fff1f2; color: #9f1239; }
 
 /* Themed scrollbars — match the light forest / gold palette */
 html {
@@ -635,6 +645,7 @@ body {
 .notification-badge.hidden { display: none; }
 .notification-panel {
   position: absolute; right: 0; top: calc(100% + .5rem); width: min(350px, 88vw);
+  max-height: min(80vh, 590px); overflow: auto;
   padding: .85rem; border: 1px solid var(--line); border-radius: 14px;
   background: #fff; box-shadow: 0 18px 45px rgba(15,23,42,.16);
 }
@@ -647,6 +658,13 @@ body {
 .notification-item.unread button { font-weight: 700; }
 .notification-item p { margin: .22rem 0; font-size: .75rem; }
 .notification-item time { color: var(--muted); font-size: .67rem; }
+#notification-list { max-height: min(48vh, 350px); overflow-y: auto; }
+.notification-view-all {
+  display: block; margin-top: .55rem; padding: .6rem .25rem .1rem;
+  border-top: 1px solid var(--line); color: var(--accent); font-size: .78rem;
+  font-weight: 700; text-align: center; text-decoration: none;
+}
+.notification-view-all:hover { text-decoration: underline; }
 .board-workspace {
   width: min(1200px, 98vw); max-height: 94vh; display: flex; flex-direction: column;
   gap: .75rem; overflow: hidden; box-shadow: 0 24px 80px rgba(15,23,42,.22);

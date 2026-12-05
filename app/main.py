@@ -8,9 +8,10 @@ import base64
 import logging
 from pathlib import Path
 import re
+import sqlite3
 import uuid
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -213,6 +214,26 @@ class BusinessPatch(BaseModel):
     description: Optional[str] = Field(default=None, max_length=2000)
 
 
+class MasterPlanRowIn(BaseModel):
+    brand_name: str = Field(min_length=1, max_length=160)
+    graphics_checked_by: str = Field(default="", max_length=120)
+    sale_status: str = Field(default="", max_length=120)
+    graphics_till_date_iso: str = Field(default="", max_length=10)
+    planning_till_date_iso: str = Field(default="", max_length=10)
+    status: str = Field(default="", max_length=120)
+    planning_due_date_iso: str = Field(default="", max_length=10)
+    planning_date_request: str = Field(default="", max_length=500)
+    planning_request_status: str = Field(default="", max_length=120)
+    graphics_due_date_iso: str = Field(default="", max_length=10)
+    graphics_request_status: str = Field(default="", max_length=120)
+    social_scheduling_due_date_iso: str = Field(default="", max_length=10)
+    social_scheduling_issue: str = Field(default="", max_length=500)
+
+
+class MasterPlanDeleteIn(BaseModel):
+    brand_name: str = Field(min_length=1, max_length=160)
+
+
 class BrandStarIn(BaseModel):
     starred: bool
 
@@ -320,6 +341,7 @@ class TaskPatch(BaseModel):
     owner: Optional[str] = None
     priority: Optional[str] = None
     deadline: Optional[str] = None
+    deadline_change_reason: str = Field(default="", max_length=1000)
     status: Optional[str] = None
     next_follow_up: Optional[str] = None
     waiting_on: Optional[str] = None
@@ -390,6 +412,11 @@ class ApprovalDecision(BaseModel):
     approved: Optional[bool] = None
     action: Optional[str] = None
     reason: str = Field(default="", max_length=2000)
+
+
+class TaskTriageDecision(BaseModel):
+    action: str = Field(pattern=r"^(approve|reject)$")
+    comment: str = Field(default="", max_length=2000)
 
 
 class LoginIn(BaseModel):
@@ -603,16 +630,14 @@ def admin_page(request: Request):
 def _admin_user_row(
     u: dict[str, Any],
 ) -> dict[str, Any]:
-    tok = db.get_google_token(u["id"]) or {}
+    tok = db.get_google_token_summary(u["id"]) or {}
 
     return {
         **auth.public_user(u),
         "department_ids": db.user_department_ids(u["id"]),
         "status": u.get("status"),
         "created_at": u.get("created_at"),
-        "google_connected": bool(
-            tok.get("token")
-        ),
+        "google_connected": bool(tok.get("connected")),
         "google_email": tok.get("email") or "",
         "last_email_pull_at": tok.get(
             "last_email_pull_at"
@@ -792,16 +817,24 @@ def admin_create_user(
         ),
         role=role,
     )
-    db.notify_super_admins(
-        "admin",
-        f"User created: {user['username']}",
-        "A workspace user account was created.",
-        str(actor["id"]),
-        target_url="/admin",
-    )
+    warning = None
+    try:
+        db.notify_super_admins(
+            "admin",
+            f"User created: {user['username']}",
+            "A workspace user account was created.",
+            str(actor["id"]),
+            target_url="/admin",
+        )
+    except sqlite3.Error:
+        logging.getLogger(__name__).exception(
+            "User created but super-admin notification failed"
+        )
+        warning = "The user was created, but the notification could not be sent."
 
     return {
-        "user": auth.public_user(user)
+        "user": auth.public_user(user),
+        "warning": warning,
     }
 
 
@@ -919,6 +952,26 @@ def admin_patch_user(
     }  # type: ignore
 
 
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(request: Request, user_id: str) -> dict[str, Any]:
+    actor = auth.require_super_admin(request)
+    try:
+        deleted = db.delete_user(user_id, str(actor["id"]))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(404, "User not found")
+    warning = None
+    try:
+        _remove_stored_profile_photo(deleted.get("profile_photo_url"))
+    except OSError:
+        logging.getLogger(__name__).exception(
+            "User account deleted but profile photo cleanup failed"
+        )
+        warning = "The account was deleted, but its profile photo could not be removed."
+    return {"ok": True, "username": deleted["username"], "warning": warning}
+
+
 # ── Core API ────────────────────────────────────────────────
 
 
@@ -1031,6 +1084,22 @@ def create_business(
         slug=body.slug,
         status=body.status,
     )
+
+
+@app.delete("/api/businesses/{business_id}")
+def delete_business(request: Request, business_id: str) -> dict[str, Any]:
+    auth.require_super_admin(request)
+    business = db.delete_business(business_id)
+    if not business:
+        raise HTTPException(404, "Brand not found")
+    _remove_stored_brand_logo(business.get("logo_url"))
+    return {"ok": True, "business_id": business_id, "name": business["name"]}
+
+
+@app.post("/api/admin/database/compact")
+def compact_database(request: Request) -> dict[str, int]:
+    auth.require_super_admin(request)
+    return db.compact_database()
 
 
 def _remove_stored_brand_logo(logo_url: Optional[str]) -> None:
@@ -1647,6 +1716,8 @@ def task_events(request: Request, task_id: str) -> list[dict[str, Any]]:
 def acknowledge_task(request: Request, task_id: str) -> dict[str, Any]:
     user = auth.require_user(request)
     task = _visible_task(user, task_id)
+    if task.get("triage_status") == "pending":
+        raise HTTPException(409, "This task request is waiting for lead triage")
     if not db.user_is_task_assignee(str(user["id"]), task_id):
         raise HTTPException(403, "Only assignees can acknowledge this task")
     acknowledged = db.acknowledge_task(task_id, str(user["id"]))
@@ -1675,6 +1746,8 @@ def start_task(request: Request, task_id: str) -> dict[str, Any]:
     task = _visible_task(user, task_id)
     if not db.user_is_task_assignee(str(user["id"]), task_id):
         raise HTTPException(403, "Only assignees can start this task")
+    if task.get("triage_status") == "pending":
+        raise HTTPException(409, "This task request is waiting for lead triage")
     if not task.get("acknowledged"):
         raise HTTPException(409, "Acknowledge the task before starting work")
     updated = db.update_task(task_id, status="in_progress", actor_user_id=str(user["id"]))
@@ -1707,20 +1780,42 @@ def get_task(request: Request, task_id: str) -> dict[str, Any]:
     return _visible_task(user, task_id)
 
 
+@app.delete("/api/tasks/{task_id}")
+def delete_task(request: Request, task_id: str) -> dict[str, Any]:
+    auth.require_super_admin(request)
+    if not db.delete_task(task_id):
+        raise HTTPException(404, "Task not found")
+    return {"ok": True, "task_id": task_id}
+
+
 @app.post("/api/tasks")
 def create_task(
     request: Request,
     body: TaskIn,
 ) -> dict[str, Any]:
-    actor = auth.require_task_manager(request)
+    actor = auth.require_user(request)
+    is_employee_request = actor.get("role") == "operator"
+    if not is_employee_request and not auth.can_manage_tasks(actor):
+        raise HTTPException(403, "Insufficient role permissions")
     fields = body.model_dump()
     approver_name = body.approver_name.strip()
     fields.pop("approver_name")
     requires_approval = bool(fields.pop("requires_approval", False))
     approver_user_id = fields.pop("approver_user_id", None)
-    approver = _validate_approver(approver_user_id, str(actor["id"]))
-    if requires_approval and not approver_user_id:
-        raise HTTPException(422, "Choose a registered approver when approval is required")
+    triage_status = "pending" if is_employee_request else "approved"
+    if is_employee_request:
+        if requires_approval or approver_user_id or approver_name:
+            raise HTTPException(403, "Only task managers can assign work approvals")
+        if not body.department_id or body.department_id not in db.user_department_ids(str(actor["id"])):
+            raise HTTPException(403, "Choose one of your departments for this task request")
+        if any(user_id != str(actor["id"]) for user_id in body.assignee_ids):
+            raise HTTPException(403, "You can only request work for yourself")
+        fields["assignee_ids"] = [str(actor["id"])]
+        fields["status"] = "open"
+    else:
+        _validate_approver(approver_user_id, str(actor["id"]))
+        if requires_approval and not approver_user_id:
+            raise HTTPException(422, "Choose a registered approver when approval is required")
     _validate_task_fields(fields)
     business_id = body.business_id or _general_business_id()
     if not db.get_business(business_id):
@@ -1733,13 +1828,45 @@ def create_task(
             raise HTTPException(422, "Choose one of your departments for this task")
         if body.department_id not in db.user_department_ids(str(actor["id"])):
             raise HTTPException(403, "You can only create tasks in your departments")
-    assignee_ids = _check_assignment(body.department_id, body.assignee_ids)
+    requested_assignee_ids = (
+        [str(actor["id"])] if is_employee_request else body.assignee_ids
+    )
+    assignee_ids = _check_assignment(body.department_id, requested_assignee_ids)
     fields["assignee_ids"] = assignee_ids
     description = fields.pop("description", None)
     if description is not None and not fields.get("notes"):
         fields["notes"] = description
     fields.pop("owner", None)
-    task = db.create_task(**fields, actor_user_id=str(actor["id"]))
+    task = db.create_task(
+        **fields,
+        actor_user_id=str(actor["id"]),
+        triage_status=triage_status,
+    )
+    if is_employee_request:
+        department = db.get_department(str(body.department_id))
+        lead_id = department.get("lead_user_id") if department else None
+        if lead_id and str(lead_id) != str(actor["id"]):
+            db.notify_user(
+                str(lead_id),
+                "task_request",
+                f"Task request needs review: {task['title']}",
+                f"{actor.get('display_name') or actor['username']} requested work for {task.get('business_name') or 'General'}.",
+                str(actor["id"]),
+                source_id=f"{task['id']}:triage-request",
+                task_id=task["id"],
+                target_url=f"/?task={task['id']}",
+            )
+        else:
+            db.notify_super_admins(
+                "task_request",
+                f"Task request needs review: {task['title']}",
+                f"{actor.get('display_name') or actor['username']} requested work for {task.get('business_name') or 'General'}.",
+                str(actor["id"]),
+                source_id=f"{task['id']}:triage-request",
+                task_id=task["id"],
+                target_url=f"/?task={task['id']}",
+            )
+        return db.get_task(task["id"]) or task
     if requires_approval:
         approval = db.create_approval(
             summary=f"Approval requested for task: {task['title']}",
@@ -1784,6 +1911,55 @@ def create_task(
     return db.get_task(task["id"]) or task
 
 
+@app.post("/api/tasks/{task_id}/triage")
+def triage_task_request(
+    request: Request,
+    task_id: str,
+    body: TaskTriageDecision,
+) -> dict[str, Any]:
+    actor = auth.require_user(request)
+    if not auth.can_manage_tasks(actor):
+        raise HTTPException(403, "Only task managers can review task requests")
+    task = _visible_task(actor, task_id)
+    if (
+        not auth.is_super_admin(actor)
+        and task.get("department_id") not in db.user_department_ids(str(actor["id"]))
+    ):
+        raise HTTPException(403, "You can only review requests in your departments")
+    if task.get("triage_status") != "pending":
+        raise HTTPException(409, "Task request has already been reviewed")
+    comment = body.comment.strip()
+    if body.action == "reject" and not comment:
+        raise HTTPException(422, "Add a reason before rejecting this request")
+    try:
+        reviewed = db.resolve_task_triage(
+            task_id,
+            str(actor["id"]),
+            action=body.action,
+            comment=comment,
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not reviewed:
+        raise HTTPException(404, "Task not found")
+    recipients = set(reviewed.get("assignee_ids", []))
+    if reviewed.get("created_by"):
+        recipients.add(str(reviewed["created_by"]))
+    decision_label = "approved" if body.action == "approve" else "rejected"
+    for recipient_id in recipients - {str(actor["id"])}:
+        db.notify_user(
+            recipient_id,
+            "task_request",
+            f"Task request {decision_label}: {reviewed['title']}",
+            comment or "Your task request is approved and ready to start.",
+            str(actor["id"]),
+            source_id=f"{task_id}:triage:{reviewed['triage_status']}:{recipient_id}",
+            task_id=task_id,
+            target_url=f"/?task={task_id}",
+        )
+    return reviewed
+
+
 @app.patch("/api/tasks/{task_id}")
 def patch_task(
     request: Request,
@@ -1797,6 +1973,18 @@ def patch_task(
         for k, v in body.model_dump().items()
         if k in body.model_fields_set and (v is not None or k in ("deadline", "next_follow_up", "department_id"))
     }
+    deadline_change_reason = str(fields.pop("deadline_change_reason", "") or "").strip()
+    if (
+        "deadline" in fields
+        and fields["deadline"] != previous.get("deadline")
+        and not deadline_change_reason
+    ):
+        raise HTTPException(422, "Explain why the deadline is changing")
+    if (
+        previous.get("triage_status") == "pending"
+        and fields.get("status") not in (None, "open")
+    ):
+        raise HTTPException(409, "This task request is waiting for lead triage")
     requires_approval = fields.pop("requires_approval", None)
     approver_user_id = fields.pop("approver_user_id", None)
     if requires_approval is False:
@@ -1849,11 +2037,33 @@ def patch_task(
         if new_ids is not None:
             fields["assignee_ids"] = _check_assignment(new_dept, new_ids)
         fields.pop("owner", None)
-    updated = db.update_task(task_id, actor_user_id=str(actor["id"]), **fields)
+    updated = db.update_task(
+        task_id,
+        actor_user_id=str(actor["id"]),
+        deadline_change_reason=deadline_change_reason,
+        **fields,
+    )
     if not updated:
         raise HTTPException(404, "Task not found")
 
     actor_id = str(actor["id"])
+    if previous.get("deadline") != updated.get("deadline"):
+        recipients = set(updated.get("assignee_ids", []))
+        if updated.get("created_by"):
+            recipients.add(str(updated["created_by"]))
+        deadline_label = updated.get("deadline") or "No deadline"
+        previous_label = previous.get("deadline") or "No deadline"
+        for recipient_id in recipients - {actor_id}:
+            db.notify_user(
+                recipient_id,
+                "deadline",
+                f"Deadline changed: {updated['title']}",
+                f"{previous_label} → {deadline_label}. Reason: {deadline_change_reason}",
+                actor_id,
+                source_id=f"{task_id}:deadline:{updated.get('updated_at')}:{recipient_id}",
+                task_id=task_id,
+                target_url=f"/?task={task_id}",
+            )
     if previous.get("priority") != updated.get("priority"):
         labels = {"P0": "Critical", "P1": "High", "P2": "Medium", "P3": "Low"}
         for assignee_id in updated.get("assignee_ids", []):
@@ -2183,6 +2393,7 @@ def reports_overview(
     start: str,
     end: str,
     department_id: Optional[str] = None,
+    business_id: Optional[str] = None,
     user_id: Optional[str] = None,
     event_id: Optional[str] = None,
     status: Optional[str] = None,
@@ -2193,13 +2404,22 @@ def reports_overview(
     if completion not in (None, "", "completed", "pending"):
         raise HTTPException(422, "completion must be completed or pending")
     event_scope = _event_task_scope(event_id, actor)
+    business_ids = event_scope[0] if event_scope else None
+    if business_id:
+        if not db.get_business(business_id):
+            raise HTTPException(404, "Brand not found")
+        business_ids = (
+            [business_id]
+            if business_ids is None or business_id in business_ids
+            else []
+        )
     start_s, end_s = _report_window(start, end)
     return db.reports_overview(
         start_s,
         end_s,
         viewer=actor,
         department_id=department_id or None,
-        business_ids=event_scope[0] if event_scope else None,
+        business_ids=business_ids,
         due_from=event_scope[1] if event_scope else None,
         due_to=event_scope[2] if event_scope else None,
         user_id=user_id or None,
@@ -3097,6 +3317,150 @@ def update_google_sheet_settings(
     }
 
 
+@app.get("/api/publishing-plan")
+def publishing_plan(request: Request, status: Optional[str] = None) -> dict[str, Any]:
+    auth.require_user(request)
+    if status not in (None, "", "active", "closed"):
+        raise HTTPException(422, "status must be active or closed")
+    rows_by_key = {
+        " ".join(str(row.get("brand_name") or "").casefold().split()): row
+        for row in db.list_master_plan_rows()
+    }
+    for row in db.list_master_plan_manual_rows():
+        key = " ".join(str(row.get("brand_name") or "").casefold().split())
+        if row.get("_deleted"):
+            rows_by_key.pop(key, None)
+            continue
+        rows_by_key[key] = {**rows_by_key.get(key, {}), **row, "manual_entry": True}
+    brand_rows = sorted(
+        rows_by_key.values(),
+        key=lambda row: str(row.get("brand_name") or "").casefold(),
+    )
+    plan_settings = db.brand_posting_plan_settings()
+    source_spreadsheet_id = plan_settings["source_spreadsheet_id"]
+    if not source_spreadsheet_id:
+        source_spreadsheet_id = db.google_sheet_sync_settings()["spreadsheet_id"]
+    today = date.today()
+    urgent_rows = []
+    status_counts: dict[str, int] = {}
+    sale_status_count = 0
+    for row in brand_rows:
+        row_status = str(row.get("status") or "").strip() or "Not set"
+        status_counts[row_status] = status_counts.get(row_status, 0) + 1
+        if row.get("sale_status"):
+            sale_status_count += 1
+        deadlines = []
+        for field, label in (
+            ("planning_till_date_iso", "Planning till"),
+            ("graphics_till_date_iso", "Graphics till"),
+            ("planning_due_date_iso", "Planning"),
+            ("graphics_due_date_iso", "Graphics"),
+            ("social_scheduling_due_date_iso", "Social scheduling"),
+        ):
+            value = row.get(field)
+            if not value:
+                continue
+            try:
+                deadline = date.fromisoformat(str(value))
+            except ValueError:
+                continue
+            request_status = str(
+                row.get({
+                    "planning_till_date_iso": "planning_request_status",
+                    "graphics_till_date_iso": "graphics_request_status",
+                    "planning_due_date_iso": "planning_request_status",
+                    "graphics_due_date_iso": "graphics_request_status",
+                    "social_scheduling_due_date_iso": "social_scheduling_issue",
+                }[field]) or ""
+            ).casefold()
+            is_complete = bool(
+                re.search(r"\b(complete|completed|approved|done|closed)\b", request_status)
+            )
+            if deadline <= today + timedelta(days=1) and not is_complete:
+                deadlines.append({"phase": label, "date": deadline.isoformat()})
+        if deadlines:
+            urgent_rows.append({
+                "brand_name": row.get("brand_name", ""),
+                "deadlines": deadlines,
+            })
+
+    posting_plans = db.list_brand_posting_plans(status or None)
+    scheduled_count = sum(
+        1
+        for plan in posting_plans
+        if plan["status"] == "active"
+        and any(str(value).strip() not in {"", "--"} for value in plan["posting_times"].values())
+    )
+    return {
+        **plan_settings,
+        "source_spreadsheet_id": source_spreadsheet_id,
+        "plans": posting_plans,
+        "brand_rows": brand_rows,
+        "metrics": {
+            "brand_count": len(brand_rows),
+            "status_counts": status_counts,
+            "sale_status_count": sale_status_count,
+            "scheduled_count": scheduled_count,
+            "urgent_count": len(urgent_rows),
+        },
+        "urgent_rows": urgent_rows,
+    }
+
+
+@app.post("/api/publishing-plan/brands")
+def save_publishing_plan_brand(
+    payload: MasterPlanRowIn,
+    request: Request,
+) -> dict[str, Any]:
+    auth.require_super_admin(request)
+    brand_name = payload.brand_name.strip()
+    if not brand_name:
+        raise HTTPException(422, "Brand name is required.")
+
+    fields = payload.model_dump()
+    fields["brand_name"] = brand_name
+    date_fields = (
+        "graphics_till_date_iso",
+        "planning_till_date_iso",
+        "planning_due_date_iso",
+        "graphics_due_date_iso",
+        "social_scheduling_due_date_iso",
+    )
+    for field in date_fields:
+        value = str(fields[field]).strip()
+        if value:
+            try:
+                date.fromisoformat(value)
+            except ValueError as exc:
+                raise HTTPException(422, f"{field} must be a valid YYYY-MM-DD date.") from exc
+        fields[field] = value
+
+    row = {
+        **fields,
+        "graphics_till_date": fields["graphics_till_date_iso"],
+        "planning_till_date": fields["planning_till_date_iso"],
+        "planning_due_date": fields["planning_due_date_iso"],
+        "graphics_due_date": fields["graphics_due_date_iso"],
+        "social_scheduling_due_date": fields["social_scheduling_due_date_iso"],
+        "manual_entry": True,
+    }
+    db.upsert_master_plan_manual_row(row)
+    return {"ok": True, "brand_name": brand_name}
+
+
+@app.delete("/api/publishing-plan/brands")
+def delete_publishing_plan_brand(
+    payload: MasterPlanDeleteIn,
+    request: Request,
+) -> dict[str, Any]:
+    auth.require_super_admin(request)
+    brand_name = payload.brand_name.strip()
+    if not brand_name:
+        raise HTTPException(422, "Brand name is required.")
+    db.delete_master_plan_row(brand_name)
+    return {"ok": True, "brand_name": brand_name}
+
+
 @app.post("/api/google/sheets/import")
 def import_google_sheet(request: Request) -> dict[str, Any]:
     actor = auth.require_super_admin(request)
@@ -3109,16 +3473,22 @@ def import_google_sheet(request: Request) -> dict[str, Any]:
         download_public_spreadsheet,
         normalize_brand_name,
         parse_master_plan,
+        parse_social_media_posting_plan,
     )
 
     try:
         workbook = download_public_spreadsheet(spreadsheet_id)
         parsed = parse_master_plan(workbook)
+        posting_plan = parse_social_media_posting_plan(workbook)
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
+    master_plan_rows_synced = db.sync_master_plan_rows(
+        parsed["brands"],
+        spreadsheet_id,
+    )
     businesses: dict[str, list[dict[str, Any]]] = {}
     for business in db.list_businesses(active_only=False):
         businesses.setdefault(normalize_brand_name(business["name"]), []).append(business)
@@ -3186,9 +3556,26 @@ def import_google_sheet(request: Request) -> dict[str, Any]:
             "conflict": "conflicting_events",
         }[status]] += 1
 
+    posting_plan_counts = {"created": 0, "updated": 0}
+    if posting_plan["available"]:
+        business_ids_by_name: dict[str, str] = {}
+        for normalized_name, matches in businesses.items():
+            if len(matches) == 1:
+                business_ids_by_name[normalized_name] = str(matches[0]["id"])
+        posting_plan_counts = db.sync_brand_posting_plans(
+            posting_plan["plans"],
+            str(posting_plan["rules"]),
+            spreadsheet_id,
+            business_ids_by_name,
+        )
+
     db.record_google_sheet_sync()
     return {
         **counts,
+        "posting_plan_available": bool(posting_plan["available"]),
+        "posting_plans_created": posting_plan_counts["created"],
+        "posting_plans_updated": posting_plan_counts["updated"],
+        "master_plan_rows_synced": master_plan_rows_synced,
         "unmatched_brands": sorted(unmatched_brands),
         "missing_departments": sorted(missing_departments),
         "skipped_event_notes": len(parsed["skipped_event_notes"]),

@@ -47,7 +47,7 @@ class DepartmentWorkspaceTests(unittest.TestCase):
 
     @staticmethod
     def _client(username):
-        client = TestClient(app)
+        client = TestClient(app, base_url="https://testserver")
         res = client.post("/api/auth/login", json={"username": username, "password": PASSWORD})
         assert res.status_code == 200, res.text
         return client
@@ -75,13 +75,25 @@ class DepartmentWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(task["checklist"]), 1)
         self.assertEqual(len(task["links"]), 1)
 
-    def test_every_user_sees_all_active_departments_and_tasks(self):
+    def test_departments_are_listed_but_tasks_are_scoped_to_responsibility(self):
         res = self.cy_c.get("/api/departments")
         self.assertEqual(res.status_code, 200)
         self.assertEqual(len(res.json()), 5)
         task = self._create()
-        tasks = self.cy_c.get("/api/tasks", params={"department_id": self.writing["id"]}).json()
-        self.assertEqual([item["id"] for item in tasks], [task["id"]])
+        self.assertEqual(
+            self.cy_c.get(
+                "/api/tasks", params={"department_id": self.writing["id"]}
+            ).json(),
+            [],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.ann_c.get("/api/tasks").json()],
+            [task["id"]],
+        )
+        self.assertEqual(
+            self.cy_c.get(f"/api/tasks/{task['id']}").status_code,
+            404,
+        )
 
     def test_five_departments_seeded_and_idempotent(self):
         db.init_db()
@@ -122,9 +134,15 @@ class DepartmentWorkspaceTests(unittest.TestCase):
             self.sa.patch(f"/api/admin/users/{self.admin['id']}", json={"status": "disabled"}).status_code, 400
         )
 
-    def test_operator_cannot_create_or_manage_tasks(self):
+    def test_operator_can_submit_task_request_but_cannot_manage_tasks(self):
         body = {"business_id": self.business["id"], "title": "Nope"}
         self.assertEqual(self.ann_c.post("/api/tasks", json=body).status_code, 403)
+        request = self.ann_c.post(
+            "/api/tasks",
+            json={**body, "department_id": self.writing["id"]},
+        )
+        self.assertEqual(request.status_code, 200, request.text)
+        self.assertEqual(request.json()["triage_status"], "pending")
         task = self._create()
         res = self.ann_c.patch(f"/api/tasks/{task['id']}", json={"assignee_ids": [self.bob["id"]]})
         self.assertEqual(res.status_code, 403)
@@ -154,14 +172,13 @@ class DepartmentWorkspaceTests(unittest.TestCase):
 
         task = self._create()
         self.assertEqual(task["assignee_ids"], [self.ann["id"]])
-        # Bob can see the task but cannot change it unless assigned.
-        self.assertEqual(self.bob_c.get(f"/api/tasks/{task['id']}").status_code, 200)
-        self.assertEqual(self.bob_c.patch(f"/api/tasks/{task['id']}", json={"status": "done"}).status_code, 403)
-        # All signed-in users can see all tasks and their conversations.
-        self.assertEqual(self.cy_c.get(f"/api/tasks/{task['id']}").status_code, 200)
-        self.assertEqual(self.cy_c.get(f"/api/tasks/{task['id']}/comments").status_code, 200)
+        # Department membership alone does not grant access to another employee's task.
+        self.assertEqual(self.bob_c.get(f"/api/tasks/{task['id']}").status_code, 404)
+        self.assertEqual(self.bob_c.patch(f"/api/tasks/{task['id']}", json={"status": "done"}).status_code, 404)
+        self.assertEqual(self.cy_c.get(f"/api/tasks/{task['id']}").status_code, 404)
+        self.assertEqual(self.cy_c.get(f"/api/tasks/{task['id']}/comments").status_code, 404)
         self.assertEqual(
-            self.cy_c.post(f"/api/tasks/{task['id']}/comments", json={"content": "hi"}).status_code, 200
+            self.cy_c.post(f"/api/tasks/{task['id']}/comments", json={"content": "hi"}).status_code, 404
         )
 
     def test_views_my_unassigned_overdue_completed(self):
@@ -184,9 +201,12 @@ class DepartmentWorkspaceTests(unittest.TestCase):
             "Mine", "Loose", "Late", "Finished"})
         self.assertEqual(
             {task["id"] for task in self.cy_c.get("/api/tasks").json()},
-            {mine["id"], unassigned["id"], overdue["id"]},
+            set(),
         )
-        self.assertTrue({mine["id"], unassigned["id"], overdue["id"]})
+        self.assertEqual(
+            {task["id"] for task in self.ann_c.get("/api/tasks").json()},
+            {mine["id"], overdue["id"]},
+        )
 
     def test_assignment_notification_includes_department_and_actor(self):
         task = self._create()

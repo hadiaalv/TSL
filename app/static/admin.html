@@ -7,8 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261120-brand1" />
-  <link rel="stylesheet" href="/static/admin.css?v=20261120-corporate2" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261204-success-feedback1" />
+  <link rel="stylesheet" href="/static/admin.css?v=20261205-user-management1" />
   <link rel="stylesheet" href="/static/corporate.css?v=20261127-profile-settings1" />
   <link rel="icon" type="image/png" href="/public/logo.png" />
   <link rel="apple-touch-icon" href="/public/logo.png" />
@@ -74,7 +74,8 @@
         <section id="view-users" class="view">
           <div class="split-users">
             <article class="panel admin-panel">
-              <h2>Create user</h2>
+              <h2>Add a team member</h2>
+              <p class="muted">Create an individual sign-in for each employee. Passwords are never displayed after creation.</p>
               <form id="create-form" class="create-grid">
                 <label>Username <input id="c-username" required autocomplete="off" /></label>
                 <label>Display name <input id="c-display" autocomplete="off" /></label>
@@ -92,7 +93,7 @@
                     <button type="button" class="pw-toggle" data-target="c-password2" aria-label="Show password">Show</button>
                   </div>
                 </label>
-                <label>Role
+                <label>Access role
                   <select id="c-role">
                     <option value="operator">operator</option>
                     <option value="admin">admin</option>
@@ -175,6 +176,6 @@
     </div>
   </div>
 
-  <script src="/static/admin.js"></script>
+  <script src="/static/admin.js?v=20261205-user-management1"></script>
 </body>
 </html>

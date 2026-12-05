@@ -1,4 +1,5 @@
 async function api(path, opts = {}) {
+  const method = String(opts.method || "GET").toUpperCase();
   const res = await fetch(path, {
     ...opts,
     headers: {
@@ -14,10 +15,30 @@ async function api(path, opts = {}) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || res.statusText);
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+    showAdminToast("Action completed successfully");
+  }
   return data;
 }
 
 const $ = (sel) => document.querySelector(sel);
+let adminToastTimer = null;
+function showAdminToast(message) {
+  let toast = $("#action-feedback");
+  if (!toast) {
+    toast = document.createElement("div");
+    toast.id = "action-feedback";
+    toast.className = "action-feedback";
+    toast.setAttribute("role", "status");
+    toast.setAttribute("aria-live", "polite");
+    document.body.append(toast);
+  }
+  toast.className = "action-feedback is-success is-visible";
+  toast.textContent = `✓ ${message}`;
+  window.clearTimeout(adminToastTimer);
+  adminToastTimer = window.setTimeout(() => toast.classList.remove("is-visible"), 3200);
+}
+
 const TITLES = {
   overview: ["Control room", "Overview"],
   users: ["Access", "Users"],
@@ -29,6 +50,7 @@ const TITLES = {
 };
 
 let overview = null;
+let currentAdminUserId = null;
 
 function escapeHtml(s) {
   return String(s ?? "")
@@ -157,7 +179,14 @@ function renderUsers(users) {
         </select>
         <input data-field="password" type="password" minlength="8" autocomplete="new-password" placeholder="New password (optional)" aria-label="Set a new password" />
         <div><span class="badge ${statusCls}">${escapeHtml(u.status)}</span>${google}</div>
-        <div><button type="button" class="ghost save-btn" data-save>Save</button></div>
+        <div class="user-actions">
+          <button type="button" class="ghost save-btn" data-save>Save</button>
+          ${
+            u.id !== currentAdminUserId
+              ? `<button type="button" class="danger-btn" data-delete>Delete</button>`
+              : `<span class="row-sub">Your account</span>`
+          }
+        </div>
       </div>`;
     })
     .join("");
@@ -178,6 +207,33 @@ function renderUsers(users) {
         await refresh();
       } catch (e) {
         alert(e.message);
+      }
+    });
+  });
+  $("#users-table").querySelectorAll("[data-delete]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const row = btn.closest(".user-row");
+      const id = row.dataset.id;
+      const username = row.querySelector(".row-title").textContent;
+      if (
+        !window.confirm(
+          `Permanently delete "${username}"? This removes the account and its personal records. This cannot be undone.`
+        )
+      ) {
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "Deleting…";
+      try {
+        const result = await api(`/api/admin/users/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+        });
+        if (result.warning) alert(result.warning);
+        await refresh();
+      } catch (e) {
+        alert(e.message);
+        btn.disabled = false;
+        btn.textContent = "Delete";
       }
     });
   });
@@ -353,23 +409,31 @@ document.querySelectorAll(".pw-toggle").forEach((btn) => {
 
 $("#create-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const form = e.currentTarget;
+  if (form.dataset.submitting === "true") return;
+  form.dataset.submitting = "true";
   const msg = $("#create-msg");
+  const save = $("#c-save");
   const pw = $("#c-password").value;
   const pw2 = $("#c-password2").value;
   msg.className = "form-msg";
   if (pw !== pw2) {
     msg.textContent = "Passwords do not match.";
     msg.classList.add("err");
+    delete form.dataset.submitting;
     return;
   }
   if (pw.length < 8) {
     msg.textContent = "Password must be at least 8 characters.";
     msg.classList.add("err");
+    delete form.dataset.submitting;
     return;
   }
+  save.disabled = true;
+  save.textContent = "Creating…";
   msg.textContent = "Creating…";
   try {
-    await api("/api/admin/users", {
+    const result = await api("/api/admin/users", {
       method: "POST",
       body: JSON.stringify({
         username: $("#c-username").value.trim(),
@@ -378,17 +442,26 @@ $("#create-form").addEventListener("submit", async (e) => {
         role: $("#c-role").value,
       }),
     });
-    msg.textContent = "User created.";
-    msg.classList.add("ok");
-    e.target.reset();
+    form.reset();
     document.querySelectorAll(".pw-toggle").forEach((b) => {
       b.textContent = "Show";
     });
-    await refresh();
+    msg.textContent = result.warning || "User created.";
+    msg.classList.add(result.warning ? "err" : "ok");
     setView("users");
+    try {
+      await refresh();
+    } catch (error) {
+      msg.textContent = `User created, but the users list could not be refreshed: ${error.message}`;
+      msg.className = "form-msg err";
+    }
   } catch (err) {
     msg.textContent = err.message;
     msg.classList.add("err");
+  } finally {
+    save.disabled = false;
+    save.textContent = "Create user";
+    delete form.dataset.submitting;
   }
 });
 
@@ -403,6 +476,7 @@ $("#admin-logout").addEventListener("click", async () => {
     window.location.href = "/";
     return;
   }
+  currentAdminUserId = me.user.id;
   $("#admin-user").textContent = `${me.user.display_name || me.user.username} · ${me.user.role}`;
   await refresh();
   const hash = (location.hash || "#overview").replace("#", "");

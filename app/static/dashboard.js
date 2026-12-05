@@ -294,7 +294,13 @@
     const stats = overview.status === "fulfilled" ? overview.value.stats : {};
     const att = today.status === "fulfilled" ? today.value : null;
     document.getElementById("dash-kpis").innerHTML = [
-      kpi({ label: "Employees", value: stats.users_active ?? "—", sub: `${num(stats.users_total)} total`, icon: "users", href: "/admin" }),
+      kpi({
+        label: "Employees",
+        value: overview.status === "fulfilled" ? num(stats.users_active) : "—",
+        sub: overview.status === "fulfilled" ? `${num(stats.users_total)} total` : "Metrics unavailable · open Admin",
+        icon: "users",
+        href: "/admin",
+      }),
       kpi({ label: "Open tasks", value: num(s.open_tasks), sub: `${num(s.due_today)} due today`, icon: "list", href: "#tasks/all" }),
       kpi({ label: "Completed", value: num(s.completed_tasks), icon: "check" }),
       kpi({ label: "Overdue", value: num(s.overdue), tone: num(s.overdue) ? "kpi-danger" : "", icon: "alert", href: "#tasks/overdue" }),

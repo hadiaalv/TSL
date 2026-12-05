@@ -360,6 +360,34 @@
   grid-template-columns: 1.2fr .9fr .8fr 1fr .9fr auto;
 }
 
+.user-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+}
+
+.danger-btn {
+  font: inherit;
+  font-size: .75rem;
+  font-weight: 650;
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 38%, var(--line));
+  background: color-mix(in srgb, var(--danger) 7%, var(--bg-elev));
+  border-radius: 8px;
+  padding: .38rem .55rem;
+  cursor: pointer;
+}
+
+.danger-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 13%, var(--bg-elev));
+}
+
+.danger-btn:disabled {
+  cursor: wait;
+  opacity: .65;
+}
+
 .data-row.biz { grid-template-columns: 1.4fr 1fr .6fr; }
 .data-row.task { grid-template-columns: 1.6fr .7fr .5fr .7fr; }
 .data-row.approval { grid-template-columns: 1.4fr 1fr auto; }
