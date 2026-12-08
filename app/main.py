@@ -299,6 +299,7 @@ class BrandSopPatch(BaseModel):
 class WorkspaceEventIn(BaseModel):
     business_id: Optional[str] = None
     business_ids: list[str] = Field(default_factory=list)
+    plan_brand_names: Optional[list[str]] = Field(default=None, max_length=200)
     title: str = Field(min_length=1, max_length=180)
     event_type: str = Field(default="event", max_length=40)
     starts_at: datetime
@@ -1336,6 +1337,7 @@ def workspace_events(
     request: Request,
     business_id: Optional[str] = None,
     include_past: bool = False,
+    include_archived: bool = False,
     limit: int = Query(default=100, ge=1, le=250),
 ) -> list[dict[str, Any]]:
     user = auth.require_user(request)
@@ -1352,6 +1354,7 @@ def workspace_events(
         business_ids=visible_business_ids,
         from_time=now,
         limit=limit,
+        include_archived=include_archived and auth.is_super_admin(user),
     )
 
 
@@ -1389,6 +1392,7 @@ def create_workspace_event(
         ends_at=ends_at.astimezone(timezone.utc).isoformat(timespec="seconds") if ends_at else None,
         notes=body.notes.strip(),
         created_by=str(user["id"]),
+        plan_brand_names=body.plan_brand_names,
     )
 
 
@@ -1439,7 +1443,26 @@ def update_workspace_event(
         ends_at=ends_at.astimezone(timezone.utc).isoformat(timespec="seconds") if ends_at else None,
         notes=body.notes.strip(),
         updated_by=str(user["id"]),
+        plan_brand_names=body.plan_brand_names,
     )
+    if not event:
+        raise HTTPException(404, "Event not found")
+    return event
+
+
+@app.post("/api/events/{event_id}/archive")
+def archive_workspace_event(request: Request, event_id: str) -> dict[str, Any]:
+    auth.require_task_manager(request)
+    event = db.set_workspace_event_status(event_id, "archived")
+    if not event:
+        raise HTTPException(404, "Event not found")
+    return event
+
+
+@app.post("/api/events/{event_id}/restore")
+def restore_workspace_event(request: Request, event_id: str) -> dict[str, Any]:
+    auth.require_super_admin(request)
+    event = db.set_workspace_event_status(event_id, "active")
     if not event:
         raise HTTPException(404, "Event not found")
     return event
@@ -3392,8 +3415,16 @@ def update_google_sheet_settings(
     }
 
 
+def _plan_brand_key(value: Any) -> str:
+    return " ".join(str(value or "").casefold().split())
+
+
 @app.get("/api/publishing-plan")
-def publishing_plan(request: Request, status: Optional[str] = None) -> dict[str, Any]:
+def publishing_plan(
+    request: Request,
+    status: Optional[str] = None,
+    event_id: Optional[str] = None,
+) -> dict[str, Any]:
     auth.require_user(request)
     if status not in (None, "", "active", "closed"):
         raise HTTPException(422, "status must be active or closed")
@@ -3466,11 +3497,48 @@ def publishing_plan(request: Request, status: Optional[str] = None) -> dict[str,
         if plan["status"] == "active"
         and any(str(value).strip() not in {"", "--"} for value in plan["posting_times"].values())
     )
+
+    plan_events = db.list_workspace_events(include_archived=False, limit=250)
+    event_brand_keys: dict[str, set[str]] = {}
+    for event in plan_events:
+        event_brand_keys[event["id"]] = {
+            _plan_brand_key(name) for name in event.get("plan_brand_names", [])
+        }
+    events_payload = [
+        {
+            "id": event["id"],
+            "title": event["title"],
+            "starts_at": event["starts_at"],
+            "ends_at": event.get("ends_at"),
+            "status": event.get("status") or "active",
+            "business_names": event.get("business_names", []),
+            "plan_brand_names": event.get("plan_brand_names", []),
+        }
+        for event in plan_events
+    ]
+    if event_id:
+        if event_id not in event_brand_keys:
+            raise HTTPException(404, "Event not found")
+        allowed_keys = event_brand_keys[event_id]
+        brand_rows = [
+            row for row in brand_rows
+            if _plan_brand_key(row.get("brand_name")) in allowed_keys
+        ]
+    brand_events: dict[str, list[str]] = {}
+    for event in plan_events:
+        for key in event_brand_keys[event["id"]]:
+            brand_events.setdefault(key, []).append(event["title"])
+    for row in brand_rows:
+        row["event_names"] = sorted(
+            brand_events.get(_plan_brand_key(row.get("brand_name")), [])
+        )
     return {
         **plan_settings,
         "source_spreadsheet_id": source_spreadsheet_id,
         "plans": posting_plans,
         "brand_rows": brand_rows,
+        "events": events_payload,
+        "last_sheet_sync_at": db.google_sheet_sync_settings().get("last_synced_at"),
         "metrics": {
             "brand_count": len(brand_rows),
             "status_counts": status_counts,
@@ -3546,6 +3614,17 @@ def save_publishing_plan_brand(
     return {"ok": True, "brand_name": brand_name}
 
 
+@app.get("/api/publishing-plan/sync")
+def publishing_plan_sync(request: Request) -> dict[str, Any]:
+    auth.require_user(request)
+    settings_row = db.google_sheet_sync_settings()
+    return {
+        "last_synced_at": settings_row.get("last_synced_at"),
+        "spreadsheet_id": settings_row.get("spreadsheet_id") or "",
+        "recent": db.list_publishing_sync_log(limit=20),
+    }
+
+
 @app.get("/api/publishing-plan/brands/{brand_name}/due-date-history")
 def publishing_plan_due_date_history(request: Request, brand_name: str) -> list[dict[str, Any]]:
     auth.require_user(request)
@@ -3585,8 +3664,16 @@ def import_google_sheet(request: Request) -> dict[str, Any]:
         parsed = parse_master_plan(workbook)
         posting_plan = parse_social_media_posting_plan(workbook)
     except RuntimeError as exc:
+        db.record_publishing_sync(
+            spreadsheet_id=spreadsheet_id, status="error",
+            message=str(exc), actor_user_id=str(actor["id"]),
+        )
         raise HTTPException(502, str(exc)) from exc
     except ValueError as exc:
+        db.record_publishing_sync(
+            spreadsheet_id=spreadsheet_id, status="error",
+            message=str(exc), actor_user_id=str(actor["id"]),
+        )
         raise HTTPException(422, str(exc)) from exc
 
     master_plan_rows_synced = db.sync_master_plan_rows(
@@ -3674,6 +3761,23 @@ def import_google_sheet(request: Request) -> dict[str, Any]:
         )
 
     db.record_google_sheet_sync()
+    conflicts = (
+        counts["conflicting_tasks"] + counts["conflicting_events"]
+    )
+    sync_status = "success" if not (unmatched_brands or missing_departments or conflicts) else "partial"
+    db.record_publishing_sync(
+        spreadsheet_id=spreadsheet_id,
+        status=sync_status,
+        brands_synced=master_plan_rows_synced,
+        tasks_synced=counts["created_tasks"] + counts["unchanged_tasks"],
+        events_synced=counts["created_events"] + counts["unchanged_events"],
+        conflicts=conflicts,
+        message=(
+            f"{len(unmatched_brands)} unmatched brands, "
+            f"{len(missing_departments)} missing departments"
+        ),
+        actor_user_id=str(actor["id"]),
+    )
     return {
         **counts,
         "posting_plan_available": bool(posting_plan["available"]),

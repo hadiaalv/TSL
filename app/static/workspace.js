@@ -1014,6 +1014,15 @@
         : esc(new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(parsed));
     };
     const canEditPlan = state.isSA;
+    const planEvents = data.events || [];
+    const normPlanName = (value) => String(value || "").trim().toLocaleLowerCase().replace(/\s+/g, " ");
+    const eventIdsByBrandKey = {};
+    planEvents.forEach((event) => {
+      (event.plan_brand_names || []).forEach((name) => {
+        const key = normPlanName(name);
+        (eventIdsByBrandKey[key] = eventIdsByBrandKey[key] || []).push(event.id);
+      });
+    });
     const rowMeta = (row) => {
       const search = Object.values(row).filter((value) => typeof value === "string")
         .join(" ").toLocaleLowerCase();
@@ -1070,7 +1079,8 @@
           data-plan-sale="${meta.sale ? "yes" : "no"}"
           data-plan-request="${meta.request ? "yes" : "no"}"
           data-plan-writing="${meta.writing ? "yes" : "no"}"
-          data-plan-designing="${meta.designing ? "yes" : "no"}">
+          data-plan-designing="${meta.designing ? "yes" : "no"}"
+          data-plan-event-ids="${esc((eventIdsByBrandKey[normPlanName(row.brand_name)] || []).join("|"))}">
           <header class="master-plan-brand-card-head">
             <div class="master-plan-brand-title">
               <h3>${displayValue(row.brand_name)}</h3>
@@ -1078,6 +1088,7 @@
                 ${row.status ? `<span class="master-plan-status">${esc(row.status)}</span>` : `<span class="master-plan-status is-empty">No status</span>`}
                 ${row.sale_status ? `<span class="master-plan-sale">${esc(row.sale_status)}</span>` : ""}
                 ${row.manual_entry ? `<span class="master-plan-source-tag">Dashboard entry</span>` : ""}
+                ${(row.event_names || []).map((name) => `<span class="master-plan-event-tag">${esc(name)}</span>`).join("")}
               </div>
             </div>
             ${canEditPlan ? `<button type="button" class="master-plan-edit" data-plan-edit="${esc(JSON.stringify(row))}">Edit</button>` : ""}
@@ -1160,11 +1171,56 @@
         </form>
       </dialog>` : "";
 
+    const eventsDialog = canEditPlan ? `
+      <dialog id="publishing-events-dialog" class="master-plan-editor">
+        <div class="master-plan-editor-heading">
+          <div><span class="eyebrow">Super admin</span><h2>Publishing events</h2></div>
+          <button type="button" id="publishing-events-close" class="master-plan-editor-close" aria-label="Close">×</button>
+        </div>
+        <p class="muted">Create events like sales or launches, link them to Publishing Plan brands, and archive them when finished. Events also appear across the dashboard calendar and reports.</p>
+        <div id="publishing-events-list" class="publishing-events-list"></div>
+        <form id="publishing-event-form" class="publishing-event-form hidden">
+          <input type="hidden" name="event_id" />
+          <div class="master-plan-editor-fields">
+            <label>Event name<input name="title" required maxlength="180" placeholder="e.g. New Year Sale" /></label>
+            <label>Type
+              <select name="event_type">
+                <option value="event">Event</option>
+                <option value="sale">Sale</option>
+                <option value="launch">Launch</option>
+                <option value="campaign">Campaign</option>
+              </select>
+            </label>
+            <label>Start date & time<input name="starts_at" type="datetime-local" required /></label>
+            <label>End date & time<input name="ends_at" type="datetime-local" /></label>
+          </div>
+          <label>Description<textarea name="notes" rows="2" maxlength="2000" placeholder="Optional details shown across the dashboard"></textarea></label>
+          <fieldset class="publishing-event-brands"><legend>Participating brands (tasks &amp; calendar)</legend>
+            <div class="publishing-event-checks">${(state.businesses || []).map((b) => `<label class="check"><input type="checkbox" name="business_id" value="${esc(b.id)}" /> ${esc(b.name)}</label>`).join("")}</div>
+          </fieldset>
+          <fieldset class="publishing-event-brands"><legend>Publishing Plan brands</legend>
+            <div class="publishing-event-checks">${brandRows.map((row) => `<label class="check"><input type="checkbox" name="plan_brand" value="${esc(row.brand_name)}" /> ${esc(row.brand_name)}</label>`).join("") || `<span class="muted">Add brands to the plan first.</span>`}</div>
+          </fieldset>
+          <p id="publishing-event-error" class="form-error hidden" role="alert"></p>
+          <div class="master-plan-editor-actions">
+            <button type="button" id="publishing-event-cancel" class="ghost">Cancel</button>
+            <button type="submit" class="primary">Save event</button>
+          </div>
+        </form>
+        <div class="master-plan-editor-actions">
+          <button type="button" id="publishing-event-new" class="primary">New event</button>
+        </div>
+      </dialog>` : "";
+
     root.innerHTML = `
       <header class="master-plan-page-heading">
         <div><span class="eyebrow">Planning dashboard</span><h1>Publishing Plan</h1>
-          <p>Manage every brand, deadline, and request in one place.</p></div>
-        ${canEditPlan ? `<button type="button" id="master-plan-add" class="primary">Add brand</button>` : ""}
+          <p>Manage every brand, deadline, and request in one place.</p>
+          ${data.last_sheet_sync_at ? `<p class="muted">Publishing sheet last synced ${esc(formatTimestamp(data.last_sheet_sync_at))} — dashboard edits are kept as manual overrides and never overwrite sheet data.</p>` : `<p class="muted">No sheet sync yet — dashboard entries are stored locally until a sheet import runs.</p>`}</div>
+        ${canEditPlan ? `<div class="master-plan-heading-actions">
+          <button type="button" id="publishing-events-manage" class="ghost">Manage events</button>
+          <button type="button" id="master-plan-add" class="primary">Add brand</button>
+        </div>` : ""}
       </header>
       <section class="master-plan-dashboard" aria-label="Publishing Plan dashboard">
         <div class="master-plan-metrics">
@@ -1196,6 +1252,12 @@
             <button type="button" data-plan-filter="request" aria-pressed="false">Requests</button>
           </div>
           <form id="master-plan-filters" class="master-plan-filters">
+            <label>Event
+              <select name="event_id">
+                <option value="">All events</option>
+                ${planEvents.map((event) => `<option value="${esc(event.id)}">${esc(event.title)}${event.plan_brand_names?.length ? ` · ${event.plan_brand_names.length} brands` : ""}</option>`).join("")}
+              </select>
+            </label>
             <label>Status
               <select name="status"><option value="">All statuses</option><option value="__empty">No status</option>${statusValues.map((value) => `<option value="${esc(value)}">${esc(value)}</option>`).join("")}</select>
             </label>
@@ -1217,7 +1279,7 @@
                ${canEditPlan ? `<button type="button" class="primary" data-open-plan-editor>Add your first brand</button>` : ""}
              </section>`}
       </section>
-      ${editor}`;
+      ${editor}${eventsDialog}`;
 
     let activeFilter = "all";
     const filterButtons = [...root.querySelectorAll("[data-plan-filter]")];
@@ -1228,8 +1290,11 @@
       const dueFrom = filterForm?.elements.due_from.value || "";
       const dueTo = filterForm?.elements.due_to.value || "";
       const query = (filterForm?.elements.query.value || "").trim().toLocaleLowerCase();
+      const selectedEvent = filterForm?.elements.event_id?.value || "";
       let visible = 0;
       cards.forEach((card) => {
+        const matchesEvent = !selectedEvent
+          || (card.dataset.planEventIds || "").split("|").includes(selectedEvent);
         const matchesFilter = activeFilter === "all"
           || (activeFilter === "urgent" && card.dataset.planUrgent === "yes")
           || (activeFilter === "sale" && card.dataset.planSale === "yes")
@@ -1242,7 +1307,7 @@
         const dates = card.dataset.planDates.split("|").filter(Boolean);
         const matchesDate = (!dueFrom && !dueTo)
           || dates.some((value) => (!dueFrom || value >= dueFrom) && (!dueTo || value <= dueTo));
-        const matches = matchesFilter && matchesStatus
+        const matches = matchesFilter && matchesStatus && matchesEvent
           && matchesDate
           && (!query || card.dataset.planSearch.includes(query));
         card.classList.toggle("hidden", !matches);
@@ -1266,6 +1331,7 @@
     });
     filterForm?.addEventListener("submit", (event) => event.preventDefault());
     filterForm?.elements.status.addEventListener("change", applyFilters);
+    filterForm?.elements.event_id?.addEventListener("change", applyFilters);
     filterForm?.elements.due_from.addEventListener("change", applyFilters);
     filterForm?.elements.due_to.addEventListener("change", applyFilters);
     filterForm?.elements.query.addEventListener("input", applyFilters);
@@ -1380,6 +1446,155 @@
         errorBox.classList.remove("hidden");
       }
     });
+
+    // ── Publishing events ──
+    const peDialog = $("#publishing-events-dialog");
+    const eventForm = $("#publishing-event-form");
+    const eventList = $("#publishing-events-list");
+    if (peDialog && eventForm && eventList) {
+      const toLocalInput = (iso) => {
+        if (!iso) return "";
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return "";
+        const pad = (n) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      };
+      const renderEventList = (events) => {
+        eventList.innerHTML = events.length ? events.map((event) => `
+          <article class="publishing-event-row${event.status === "archived" ? " is-archived" : ""}">
+            <div>
+              <strong>${esc(event.title)}</strong>
+              <span class="muted">${esc(fmtDate(event.starts_at))}${event.ends_at ? ` – ${esc(fmtDate(event.ends_at))}` : ""} · ${(event.plan_brand_names || []).length} plan brands</span>
+              ${event.status === "archived" ? `<span class="master-plan-source-tag">Archived</span>` : ""}
+            </div>
+            <div class="publishing-event-actions">
+              <button type="button" class="ghost mini" data-pe-edit="${esc(event.id)}">Edit</button>
+              ${event.status === "archived"
+                ? `<button type="button" class="ghost mini" data-pe-restore="${esc(event.id)}">Restore</button>`
+                : `<button type="button" class="ghost mini" data-pe-archive="${esc(event.id)}">Archive</button>`}
+            </div>
+          </article>`).join("") : `<p class="muted">No events yet. Create one to group brands under a sale or launch.</p>`;
+        eventList.querySelectorAll("[data-pe-edit]").forEach((button) => {
+          button.addEventListener("click", async () => {
+            try {
+              const event = await api(`/api/events/${encodeURIComponent(button.dataset.peEdit)}`);
+              openEventForm(event);
+            } catch (error) {
+              toast(`Could not load event: ${error.message}`);
+            }
+          });
+        });
+        eventList.querySelectorAll("[data-pe-archive]").forEach((button) => {
+          button.addEventListener("click", async () => {
+            if (!window.confirm("Archive this event? It will be hidden from the plan and calendar but can be restored.")) return;
+            try {
+              await api(`/api/events/${encodeURIComponent(button.dataset.peArchive)}/archive`, { method: "POST" });
+              toast("Event archived.");
+              await renderPublishingPlan();
+              $("#publishing-events-manage")?.click();
+            } catch (error) {
+              toast(`Could not archive event: ${error.message}`);
+            }
+          });
+        });
+        eventList.querySelectorAll("[data-pe-restore]").forEach((button) => {
+          button.addEventListener("click", async () => {
+            try {
+              await api(`/api/events/${encodeURIComponent(button.dataset.peRestore)}/restore`, { method: "POST" });
+              toast("Event restored.");
+              await renderPublishingPlan();
+              $("#publishing-events-manage")?.click();
+            } catch (error) {
+              toast(`Could not restore event: ${error.message}`);
+            }
+          });
+        });
+      };
+      const openEventForm = (event = null) => {
+        eventForm.reset();
+        eventForm.elements.event_id.value = event?.id || "";
+        eventForm.elements.title.value = event?.title || "";
+        eventForm.elements.event_type.value = event?.event_type || "event";
+        eventForm.elements.starts_at.value = toLocalInput(event?.starts_at);
+        eventForm.elements.ends_at.value = toLocalInput(event?.ends_at);
+        eventForm.elements.notes.value = event?.notes || "";
+        const businessIds = new Set(event?.business_ids || []);
+        const planNames = new Set((event?.plan_brand_names || []).map(normPlanName));
+        eventForm.querySelectorAll('input[name="business_id"]').forEach((box) => {
+          box.checked = businessIds.has(box.value);
+        });
+        eventForm.querySelectorAll('input[name="plan_brand"]').forEach((box) => {
+          box.checked = planNames.has(normPlanName(box.value));
+        });
+        $("#publishing-event-error").classList.add("hidden");
+        eventForm.classList.remove("hidden");
+        eventForm.elements.title.focus();
+      };
+      $("#publishing-events-manage")?.addEventListener("click", async () => {
+        peDialog.showModal();
+        eventForm.classList.add("hidden");
+        eventList.innerHTML = `<p class="muted">Loading events…</p>`;
+        try {
+          const events = await api("/api/events?include_past=true&include_archived=true&limit=250");
+          renderEventList(events);
+        } catch (error) {
+          eventList.innerHTML = `<p class="form-error">${esc(error.message)}</p>`;
+        }
+      });
+      $("#publishing-events-close")?.addEventListener("click", () => peDialog.close());
+      $("#publishing-event-new")?.addEventListener("click", () => openEventForm());
+      $("#publishing-event-cancel")?.addEventListener("click", () => {
+        eventForm.classList.add("hidden");
+        eventForm.reset();
+      });
+      eventForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const errorBox = $("#publishing-event-error");
+        const fd = new FormData(eventForm);
+        const businessIds = fd.getAll("business_id");
+        const planBrandNames = fd.getAll("plan_brand");
+        const startsAt = eventForm.elements.starts_at.value;
+        const endsAt = eventForm.elements.ends_at.value;
+        if (!businessIds.length) {
+          errorBox.textContent = "Choose at least one participating brand.";
+          errorBox.classList.remove("hidden");
+          return;
+        }
+        if (!startsAt) {
+          errorBox.textContent = "Start date is required.";
+          errorBox.classList.remove("hidden");
+          return;
+        }
+        if (endsAt && endsAt < startsAt) {
+          errorBox.textContent = "End must be on or after the start.";
+          errorBox.classList.remove("hidden");
+          return;
+        }
+        const payload = {
+          business_id: businessIds[0],
+          business_ids: businessIds,
+          plan_brand_names: planBrandNames,
+          title: String(fd.get("title") || "").trim(),
+          event_type: String(fd.get("event_type") || "event"),
+          starts_at: new Date(startsAt).toISOString(),
+          ends_at: endsAt ? new Date(endsAt).toISOString() : null,
+          notes: String(fd.get("notes") || "").trim(),
+        };
+        const eventId = eventForm.elements.event_id.value;
+        try {
+          await api(eventId ? `/api/events/${encodeURIComponent(eventId)}` : "/api/events", {
+            method: eventId ? "PATCH" : "POST",
+            body: JSON.stringify(payload),
+          });
+          toast(eventId ? "Event updated." : "Event created.");
+          peDialog.close();
+          await renderPublishingPlan();
+        } catch (error) {
+          errorBox.textContent = error.message;
+          errorBox.classList.remove("hidden");
+        }
+      });
+    }
   }
 
   // ── Reports ───────────────────────────────────────────────

@@ -181,6 +181,10 @@ def connect() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(settings.db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA temp_store = MEMORY")
     try:
         yield conn
         conn.commit()
@@ -761,7 +765,14 @@ def _migrate_workspace(conn: sqlite3.Connection) -> None:
         "ON notifications (recipient_user_id, dismissed_at, read_at, created_at DESC)"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_department ON tasks(department_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_business ON tasks(business_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_task_comments_task ON task_comments(task_id, created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_task_comments_author ON task_comments(author_user_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_task ON notifications(task_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_workspace_event_brands_event ON workspace_event_brands(event_id)")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_time_entries_department ON task_time_entries(department_id)"
     )
@@ -902,6 +913,10 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE workspace_events ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''"
         )
+    if "status" not in event_cols:
+        conn.execute(
+            "ALTER TABLE workspace_events ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
+        )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS workspace_event_brands (
@@ -910,6 +925,20 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (event_id, business_id)
         )
         """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS publishing_event_brands (
+            event_id TEXT NOT NULL REFERENCES workspace_events(id) ON DELETE CASCADE,
+            brand_key TEXT NOT NULL,
+            brand_name TEXT NOT NULL,
+            PRIMARY KEY (event_id, brand_key)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_publishing_event_brands_event "
+        "ON publishing_event_brands(event_id)"
     )
     conn.execute(
         """
@@ -1004,6 +1033,20 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_publishing_due_history_brand
             ON publishing_due_date_history(brand_key, changed_at DESC);
+        CREATE TABLE IF NOT EXISTS publishing_sync_log (
+            id TEXT PRIMARY KEY,
+            spreadsheet_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            brands_synced INTEGER NOT NULL DEFAULT 0,
+            tasks_synced INTEGER NOT NULL DEFAULT 0,
+            events_synced INTEGER NOT NULL DEFAULT 0,
+            conflicts INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            actor_user_id TEXT REFERENCES users(id),
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_publishing_sync_log_created
+            ON publishing_sync_log(created_at DESC);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_google_sheet_task_source
             ON tasks(source_ref)
             WHERE source = 'google_sheet' AND source_ref != '';
@@ -1915,6 +1958,51 @@ def list_brand_preferences(user_id: str) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def _plan_brand_key(name: str) -> str:
+    return " ".join(str(name or "").casefold().split())
+
+
+def _replace_publishing_event_brands(
+    conn: sqlite3.Connection,
+    event_id: str,
+    brand_names: Optional[list[str]],
+) -> None:
+    conn.execute(
+        "DELETE FROM publishing_event_brands WHERE event_id = ?", (event_id,)
+    )
+    seen: set[str] = set()
+    for name in brand_names or []:
+        display = str(name).strip()
+        key = _plan_brand_key(display)
+        if not display or key in seen:
+            continue
+        seen.add(key)
+        conn.execute(
+            "INSERT OR IGNORE INTO publishing_event_brands (event_id, brand_key, brand_name) "
+            "VALUES (?, ?, ?)",
+            (event_id, key, display),
+        )
+
+
+def _publishing_event_brands_map(
+    conn: sqlite3.Connection, event_ids: list[str]
+) -> dict[str, list[str]]:
+    if not event_ids:
+        return {}
+    marks = ",".join("?" * len(event_ids))
+    rows = conn.execute(
+        f"""
+        SELECT event_id, brand_name FROM publishing_event_brands
+        WHERE event_id IN ({marks}) ORDER BY brand_name COLLATE NOCASE
+        """,
+        event_ids,
+    ).fetchall()
+    result: dict[str, list[str]] = {}
+    for row in rows:
+        result.setdefault(row["event_id"], []).append(row["brand_name"])
+    return result
+
+
 def create_workspace_event(
     business_id: str,
     title: str,
@@ -1924,6 +2012,7 @@ def create_workspace_event(
     created_by: Optional[str] = None,
     business_ids: Optional[list[str]] = None,
     ends_at: Optional[str] = None,
+    plan_brand_names: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     event_id = _uid()
     businesses = list(dict.fromkeys(business_ids or [business_id]))
@@ -1946,6 +2035,7 @@ def create_workspace_event(
             "INSERT INTO workspace_event_brands (event_id, business_id) VALUES (?, ?)",
             [(event_id, item) for item in businesses],
         )
+        _replace_publishing_event_brands(conn, event_id, plan_brand_names)
         _notify_event_recipients(
             conn,
             event_id=event_id,
@@ -1969,6 +2059,7 @@ def update_workspace_event(
     ends_at: Optional[str],
     notes: str,
     updated_by: Optional[str],
+    plan_brand_names: Optional[list[str]] = None,
 ) -> Optional[dict[str, Any]]:
     businesses = list(dict.fromkeys(business_ids))
     if not businesses:
@@ -1997,6 +2088,8 @@ def update_workspace_event(
             "INSERT INTO workspace_event_brands (event_id, business_id) VALUES (?, ?)",
             [(event_id, item) for item in businesses],
         )
+        if plan_brand_names is not None:
+            _replace_publishing_event_brands(conn, event_id, plan_brand_names)
         _notify_event_recipients(
             conn,
             event_id=event_id,
@@ -2061,6 +2154,20 @@ def delete_workspace_event(event_id: str) -> bool:
     return True
 
 
+def set_workspace_event_status(event_id: str, status: str) -> Optional[dict[str, Any]]:
+    """Archive or restore an event without deleting its history."""
+    if status not in ("active", "archived"):
+        raise ValueError("status must be active or archived")
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE workspace_events SET status = ? WHERE id = ?",
+            (status, event_id),
+        )
+        if not cur.rowcount:
+            return None
+    return get_workspace_event(event_id)
+
+
 def get_workspace_event(event_id: str) -> Optional[dict[str, Any]]:
     with connect() as conn:
         row = conn.execute(
@@ -2075,6 +2182,8 @@ def get_workspace_event(event_id: str) -> Optional[dict[str, Any]]:
         if not row:
             return None
         result = dict(row)
+        result["status"] = result.get("status") or "active"
+        result["plan_brand_names"] = _publishing_event_brands_map(conn, [event_id]).get(event_id, [])
         related = conn.execute(
             """
             SELECT eb.business_id, b.name
@@ -2167,9 +2276,12 @@ def list_workspace_events(
     business_ids: Optional[list[str]] = None,
     from_time: Optional[str] = None,
     limit: int = 100,
+    include_archived: bool = False,
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
     params: list[Any] = []
+    if not include_archived:
+        clauses.append("e.status != 'archived'")
     if business_id:
         clauses.append(
             "EXISTS (SELECT 1 FROM workspace_event_brands eb WHERE eb.event_id = e.id AND eb.business_id = ?)"
@@ -2220,12 +2332,18 @@ def list_workspace_events(
         brands_by_event.setdefault(brand["event_id"], []).append(
             {"id": brand["business_id"], "name": brand["name"]}
         )
+    with connect() as conn:
+        plan_brands_by_event = _publishing_event_brands_map(
+            conn, [row["id"] for row in result]
+        )
     for event in result:
         brands = brands_by_event.get(event["id"], [])
         if not brands:
             brands = [{"id": event["business_id"], "name": event["business_name"]}]
         event["business_ids"] = [brand["id"] for brand in brands]
         event["business_names"] = [brand["name"] for brand in brands]
+        event["status"] = event.get("status") or "active"
+        event["plan_brand_names"] = plan_brands_by_event.get(event["id"], [])
     return result
 
 
@@ -3111,6 +3229,47 @@ def record_google_sheet_sync() -> None:
             """,
             (_now(),),
         )
+
+
+def record_publishing_sync(
+    *,
+    spreadsheet_id: str,
+    status: str,
+    brands_synced: int = 0,
+    tasks_synced: int = 0,
+    events_synced: int = 0,
+    conflicts: int = 0,
+    message: str = "",
+    actor_user_id: Optional[str] = None,
+) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO publishing_sync_log
+                (id, spreadsheet_id, status, brands_synced, tasks_synced,
+                 events_synced, conflicts, message, actor_user_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                _uid(), spreadsheet_id, status, brands_synced, tasks_synced,
+                events_synced, conflicts, message[:500], actor_user_id, _now(),
+            ),
+        )
+
+
+def list_publishing_sync_log(limit: int = 20) -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT l.*, COALESCE(u.display_name, u.username, 'System') AS actor_name
+            FROM publishing_sync_log l
+            LEFT JOIN users u ON u.id = l.actor_user_id
+            ORDER BY l.created_at DESC, l.id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def sync_brand_posting_plans(

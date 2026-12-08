@@ -918,8 +918,57 @@ async function loadTaskComments(taskId) {
   const container = $(`[data-comments-task="${CSS.escape(taskId)}"] .task-comments-list`);
   if (!container) return;
   container.innerHTML = comments.length
-    ? comments.map((comment) => `<p class="task-comment"><strong>${esc(comment.author_display_name || comment.author_username)}</strong> <time>${esc(formatTimestamp(comment.created_at))}</time><br>${esc(comment.content)}</p>`).join("")
+    ? comments.map((comment) => {
+        const canEdit = String(comment.author_user_id) === String(currentUserId) || currentCanManageTasks;
+        return `<article class="task-comment" data-comment-id="${esc(comment.id)}">
+          <strong>${esc(comment.author_display_name || comment.author_username)}</strong>
+          <time>${esc(formatTimestamp(comment.created_at))}</time>
+          ${comment.edited_at ? `<span class="comment-edited">(edited ${esc(formatTimestamp(comment.edited_at))})</span>` : ""}
+          ${canEdit ? `<button type="button" class="ghost mini task-comment-edit" data-comment-edit>Edit</button>` : ""}
+          <p class="task-comment-content">${esc(comment.content)}</p>
+          ${canEdit ? `<form class="task-comment-edit-form hidden" data-comment-edit-form>
+            <textarea rows="3" maxlength="2000" required>${esc(comment.content)}</textarea>
+            <div class="task-comment-edit-actions">
+              <button type="submit" class="ghost mini">Save</button>
+              <button type="button" class="ghost mini" data-comment-edit-cancel>Cancel</button>
+            </div>
+          </form>` : ""}
+        </article>`;
+      }).join("")
     : `<p class="muted task-comment">No comments yet.</p>`;
+  container.querySelectorAll("[data-comment-edit]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const article = button.closest(".task-comment");
+      article.querySelector(".task-comment-content").classList.add("hidden");
+      article.querySelector("[data-comment-edit-form]").classList.remove("hidden");
+      article.querySelector("[data-comment-edit]").classList.add("hidden");
+      article.querySelector("textarea").focus();
+    });
+  });
+  container.querySelectorAll("[data-comment-edit-cancel]").forEach((button) => {
+    button.addEventListener("click", () => loadTaskComments(taskId));
+  });
+  container.querySelectorAll("[data-comment-edit-form]").forEach((form) => {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const article = form.closest(".task-comment");
+      const content = form.querySelector("textarea").value.trim();
+      if (!content) return;
+      const save = form.querySelector("button[type=submit]");
+      save.disabled = true;
+      try {
+        await api(`/api/tasks/${encodeURIComponent(taskId)}/comments/${encodeURIComponent(article.dataset.commentId)}`, {
+          method: "PUT",
+          body: JSON.stringify({ content }),
+        });
+        await loadTaskComments(taskId);
+        await refreshNotifications();
+      } catch (error) {
+        save.disabled = false;
+        $("#board-status").textContent = `Could not save comment: ${error.message}`;
+      }
+    });
+  });
 }
 
 function bindBoardInteractions() {
@@ -2473,28 +2522,44 @@ function formatSlackText(text) {
     .replace(/(^|\s)_([^_\n]+)_(?=\s|$|[.,!?])/g, "$1<em>$2</em>");
 }
 
+function slackKindTag(kind) {
+  return { channel: "#", private: "🔒", group: "◈", dm: "" }[kind] || "";
+}
+
 function renderSlackConversations() {
   const filter = ($("#slack-filter")?.value || "").toLowerCase();
-  const labels = { channel: "Channels", private: "Private channels", group: "Group messages", dm: "Direct messages" };
   const items = slackState.conversations.filter((c) => c.name.toLowerCase().includes(filter));
   const target = $("#slack-conversations");
   if (!items.length) {
     target.innerHTML = `<p class="muted">No conversations found.</p>`;
     return;
   }
-  let html = "";
-  let last = "";
-  items.forEach((c) => {
-    if (c.kind !== last) {
-      html += `<h4>${labels[c.kind]}</h4>`;
-      last = c.kind;
-    }
+  target.innerHTML = items.map((c) => {
     const count = slackState.unread[c.id]?.count || 0;
-    const prefix = c.kind === "dm" ? `<span class="slack-dot"></span>` : c.kind === "private" ? "🔒 " : "";
+    const tag = slackKindTag(c.kind);
+    const prefix = c.kind === "dm" ? `<span class="slack-dot"></span>` : tag ? `<span class="slack-kind">${tag}</span> ` : "";
     const label = c.kind === "channel" ? esc(c.name) : `${prefix}${esc(c.name)}`;
-    html += `<button type="button" class="slack-conv${c.id === slackState.channel ? " active" : ""}${count ? " unread" : ""}" data-conv="${esc(c.id)}" data-name="${esc(c.name)}"><span class="slack-conv-name">${label}</span>${count ? `<span class="slack-badge">${count > 9 ? "9+" : count}</span>` : ""}</button>`;
-  });
-  target.innerHTML = html;
+    return `<button type="button" class="slack-conv${c.id === slackState.channel ? " active" : ""}${count ? " unread" : ""}" data-conv="${esc(c.id)}" data-name="${esc(c.name)}"><span class="slack-conv-name">${label}</span>${count ? `<span class="slack-badge">${count > 9 ? "9+" : count}</span>` : ""}</button>`;
+  }).join("");
+}
+
+function bumpSlackConversation(channelId, ts) {
+  const index = slackState.conversations.findIndex((c) => c.id === channelId);
+  if (index < 0) return;
+  const [conv] = slackState.conversations.splice(index, 1);
+  if (ts && Number(ts) > Number(conv.last_ts || 0)) conv.last_ts = String(ts);
+  const convTs = Number(conv.last_ts || 0);
+  let insertAt = slackState.conversations.length;
+  for (let i = 0; i < slackState.conversations.length; i += 1) {
+    if (convTs > Number(slackState.conversations[i].last_ts || 0)) {
+      insertAt = i;
+      break;
+    }
+  }
+  slackState.conversations.splice(insertAt, 0, conv);
+  if (currentRoute().view === "chat" && !$("#slack-app")?.classList.contains("hidden")) {
+    renderSlackConversations();
+  }
 }
 
 function renderSlackFiles(files) {
@@ -2644,6 +2709,7 @@ async function uploadSlackFile(file, target) {
   setStatus(`Uploading ${file.name}…`);
   try {
     await api("/api/slack/upload", { method: "POST", body: form });
+    bumpSlackConversation(slackState.channel, Date.now() / 1000);
     input.value = "";
     setStatus(`Sent ${file.name}.`);
     await loadSlackMessages({ scroll: true });
@@ -2742,6 +2808,7 @@ async function pollSlackUnread() {
     }
     slackState.unreadSeen = Object.fromEntries(Object.entries(next).map(([cid, info]) => [cid, info.ts]));
     slackState.unread = next;
+    Object.entries(next).forEach(([cid, info]) => bumpSlackConversation(cid, info.ts));
     updateSlackNavBadge();
     if (currentRoute().view === "chat" && !$("#slack-app").classList.contains("hidden")) renderSlackConversations();
     if (fresh) {
@@ -2892,10 +2959,11 @@ function bindSlackHandlers() {
     if (!text || !slackState.threadTs) return;
     input.disabled = true;
     try {
-      await api("/api/slack/messages", {
+      const sent = await api("/api/slack/messages", {
         method: "POST",
         body: JSON.stringify({ channel: slackState.channel, text, thread_ts: slackState.threadTs }),
       });
+      bumpSlackConversation(slackState.channel, sent?.ts || Date.now() / 1000);
       input.value = "";
       await loadSlackThread({ scroll: true });
       await loadSlackMessages();
@@ -2913,10 +2981,11 @@ function bindSlackHandlers() {
     if (!text || !slackState.channel) return;
     input.disabled = true;
     try {
-      await api("/api/slack/messages", {
+      const sent = await api("/api/slack/messages", {
         method: "POST",
         body: JSON.stringify({ channel: slackState.channel, text }),
       });
+      bumpSlackConversation(slackState.channel, sent?.ts || Date.now() / 1000);
       input.value = "";
       await loadSlackMessages({ scroll: true });
     } catch (error) {

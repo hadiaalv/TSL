@@ -276,15 +276,68 @@ def list_conversations(user_id: str) -> list[dict[str, Any]]:
             name = "#" + conv.get("name", "")
         items.append({"id": conv["id"], "name": name, "kind": kind})
     order = {"channel": 0, "private": 1, "group": 2, "dm": 3}
-    return sorted(items, key=lambda c: (order[c["kind"]], c["name"].lower()))
+    now = time.time()
+    activity: dict[str, float] = {}
+    for item in items:
+        cached = _conv_activity.get((user_id, item["id"]))
+        if cached and now - cached[1] < ACTIVITY_TTL_SECONDS:
+            activity[item["id"]] = cached[0]
+    fetched = 0
+    for item in items:
+        if item["id"] in activity:
+            continue
+        if fetched >= ACTIVITY_MAX_FETCH:
+            break
+        try:
+            history = _call(
+                "conversations.history", token, channel=item["id"], limit=1
+            )
+            messages = history.get("messages") or []
+            ts = float(messages[0]["ts"]) if messages else 0.0
+        except (RuntimeError, KeyError, TypeError, ValueError):
+            ts = 0.0
+        _conv_activity[(user_id, item["id"])] = (ts, now)
+        activity[item["id"]] = ts
+        fetched += 1
+    for item in items:
+        item["last_ts"] = (
+            f"{activity[item['id']]:.6f}" if activity.get(item["id"]) else ""
+        )
+    return sorted(
+        items,
+        key=lambda c: (
+            -activity.get(c["id"], 0.0),
+            order[c["kind"]],
+            c["name"].lower(),
+        ),
+    )
 
 
 _MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 _read_marks: dict[tuple[str, str], str] = {}
 _baseline: dict[str, str] = {}
 _unread_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+# (user_id, channel) -> (latest activity ts, fetched_at)
+_conv_activity: dict[tuple[str, str], tuple[float, float]] = {}
 UNREAD_TTL_SECONDS = 12
 UNREAD_MAX_CONVERSATIONS = 40
+ACTIVITY_TTL_SECONDS = 900
+ACTIVITY_MAX_FETCH = 150
+
+
+def _touch_activity(user_id: str, channel: str, ts: Any) -> None:
+    try:
+        value = float(ts)
+    except (TypeError, ValueError):
+        return
+    _conv_activity[(user_id, channel)] = (value, time.time())
+
+
+def _conv_activity_ts(user_id: str, channel: str) -> float:
+    entry = _conv_activity.get((user_id, channel))
+    if entry and time.time() - entry[1] < ACTIVITY_TTL_SECONDS:
+        return entry[0]
+    return 0.0
 
 
 def _resolve_mentions(token: str, text: str) -> str:
@@ -340,6 +393,7 @@ def unread(user_id: str) -> dict[str, Any]:
         if not incoming:
             continue
         latest = incoming[0]
+        _touch_activity(user_id, cid, latest.get("ts"))
         sender = latest.get("user", "")
         files = latest.get("files") or []
         text = _resolve_mentions(token, latest.get("text", "")) or (
@@ -438,9 +492,12 @@ def list_messages(user_id: str, channel: str, limit: int = 100) -> list[dict[str
     token = row["access_token"]
     _load_users(token, user_id)
     data = _call("conversations.history", token, channel=channel, limit=limit)
+    raw_messages = data.get("messages") or []
+    if raw_messages:
+        _touch_activity(user_id, channel, raw_messages[0].get("ts"))
     messages = [
         _shape(token, row, msg)
-        for msg in reversed(data.get("messages", []))
+        for msg in reversed(raw_messages)
         if msg.get("subtype") not in _HIDDEN_SUBTYPES
     ]
     if messages:
@@ -452,7 +509,10 @@ def list_replies(user_id: str, channel: str, thread_ts: str) -> list[dict[str, A
     row = _token(user_id)
     token = row["access_token"]
     data = _call("conversations.replies", token, channel=channel, ts=thread_ts, limit=200)
-    return [_shape(token, row, msg) for msg in data.get("messages", [])]
+    replies = data.get("messages") or []
+    if replies:
+        _touch_activity(user_id, channel, replies[-1].get("ts"))
+    return [_shape(token, row, msg) for msg in replies]
 
 
 def post_message(
@@ -463,6 +523,7 @@ def post_message(
     if thread_ts:
         params["thread_ts"] = thread_ts
     data = _call("chat.postMessage", token, post=True, **params)
+    _touch_activity(user_id, channel, data.get("ts"))
     return {"ts": data.get("ts")}
 
 

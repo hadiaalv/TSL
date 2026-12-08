@@ -1262,3 +1262,17 @@ a.posting-plan-link:hover { text-decoration: underline; }
   #board-modal .board-edit-actions { justify-content: stretch; }
   #board-modal .board-edit-actions button { flex: 1; }
 }
+
+/* Publishing events */
+.master-plan-heading-actions { display: flex; gap: .5rem; align-items: center; }
+.master-plan-event-tag { display: inline-block; width: fit-content; margin-top: 5px; padding: 1px 7px; border-radius: 999px; background: #ecfdf5; color: #047857; font-size: .66rem; font-weight: 600; }
+.publishing-events-list { display: grid; gap: .5rem; margin: .75rem 0; max-height: 50vh; overflow: auto; }
+.publishing-event-row { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .55rem .7rem; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.publishing-event-row.is-archived { opacity: .6; }
+.publishing-event-row strong { display: block; }
+.publishing-event-actions { display: flex; gap: .35rem; flex-shrink: 0; }
+.publishing-event-form { display: grid; gap: .7rem; margin: .75rem 0; }
+.publishing-event-brands { border: 1px solid var(--line); border-radius: 10px; padding: .55rem .7rem; }
+.publishing-event-brands legend { font-size: .78rem; font-weight: 600; padding: 0 .3rem; }
+.publishing-event-checks { display: flex; flex-wrap: wrap; gap: .35rem .9rem; max-height: 140px; overflow: auto; }
+.publishing-event-checks .check { display: inline-flex; align-items: center; gap: .3rem; font-size: .8rem; font-weight: 400; }

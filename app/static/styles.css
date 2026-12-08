@@ -744,6 +744,10 @@ body {
 .comment-edit-form > div { display: flex; gap: .4rem; }
 .task-comment { margin: .35rem 0; font-size: .7rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-comment strong { color: var(--accent); }
+.task-comment .task-comment-edit { margin-left: .35rem; padding: 0; font-size: .68rem; }
+.task-comment-edit-form { display: grid; gap: .35rem; margin-top: .35rem; }
+.task-comment-edit-form textarea { width: 100%; min-height: 55px; resize: vertical; }
+.task-comment-edit-actions { display: flex; gap: .4rem; }
 .task-comment-form { display: grid; gap: .35rem; margin-top: .4rem; }
 .task-comment-form textarea { width: 100%; min-height: 55px; resize: vertical; }
 .mention-suggestions { display: flex; flex-wrap: wrap; gap: .3rem; }
