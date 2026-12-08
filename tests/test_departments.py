@@ -76,9 +76,12 @@ class DepartmentWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(task["links"]), 1)
 
     def test_departments_are_listed_but_tasks_are_scoped_to_responsibility(self):
-        res = self.cy_c.get("/api/departments")
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(len(res.json()), 5)
+        self.assertEqual(self.cy_c.get("/api/departments").json(), [])
+        self.assertEqual(
+            {department["id"] for department in self.ann_c.get("/api/departments").json()},
+            {self.writing["id"], self.design["id"]},
+        )
+        self.assertEqual(len(self.sa.get("/api/departments").json()), 5)
         task = self._create()
         self.assertEqual(
             self.cy_c.get(
@@ -172,9 +175,9 @@ class DepartmentWorkspaceTests(unittest.TestCase):
 
         task = self._create()
         self.assertEqual(task["assignee_ids"], [self.ann["id"]])
-        # Department membership alone does not grant access to another employee's task.
-        self.assertEqual(self.bob_c.get(f"/api/tasks/{task['id']}").status_code, 404)
-        self.assertEqual(self.bob_c.patch(f"/api/tasks/{task['id']}", json={"status": "done"}).status_code, 404)
+        # Department members can see department records but still cannot mutate another person's task.
+        self.assertEqual(self.bob_c.get(f"/api/tasks/{task['id']}").status_code, 200)
+        self.assertEqual(self.bob_c.patch(f"/api/tasks/{task['id']}", json={"status": "done"}).status_code, 403)
         self.assertEqual(self.cy_c.get(f"/api/tasks/{task['id']}").status_code, 404)
         self.assertEqual(self.cy_c.get(f"/api/tasks/{task['id']}/comments").status_code, 404)
         self.assertEqual(
@@ -205,7 +208,7 @@ class DepartmentWorkspaceTests(unittest.TestCase):
         )
         self.assertEqual(
             {task["id"] for task in self.ann_c.get("/api/tasks").json()},
-            {mine["id"], overdue["id"]},
+            {mine["id"], unassigned["id"], overdue["id"]},
         )
 
     def test_assignment_notification_includes_department_and_actor(self):
@@ -251,6 +254,49 @@ class DepartmentWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.ann_c.get("/api/notifications").json()["unread_count"], 0)
         self.assertEqual(self.ann_c.get("/api/notifications", params={"filter": "bogus"}).status_code, 422)
 
+    def test_removed_member_loses_department_task_and_notification_access(self):
+        task = self._create()
+        notification = self.ann_c.get("/api/notifications").json()["items"][0]
+        removed = self.sa.delete(
+            f"/api/departments/{self.writing['id']}/members/{self.ann['id']}"
+        )
+        self.assertEqual(removed.status_code, 200)
+        self.assertEqual(
+            [department["id"] for department in self.ann_c.get("/api/departments").json()],
+            [self.design["id"]],
+        )
+        self.assertEqual(self.ann_c.get(f"/api/tasks/{task['id']}").status_code, 404)
+        notification_data = self.ann_c.get("/api/notifications").json()
+        self.assertEqual(notification_data["items"], [])
+        self.assertEqual(notification_data["unread_count"], 0)
+        self.assertEqual(
+            self.ann_c.post(f"/api/notifications/{notification['id']}/read").status_code,
+            404,
+        )
+
+    def test_reports_require_membership_in_requested_department_and_user(self):
+        start = "2026-11-01T00:00:00Z"
+        end = "2026-12-30T00:00:00Z"
+        own_department = self.ann_c.get(
+            "/api/reports/overview",
+            params={"start": start, "end": end, "department_id": self.writing["id"]},
+        )
+        self.assertEqual(own_department.status_code, 200, own_department.text)
+        foreign_department = self.ann_c.get(
+            "/api/reports/overview",
+            params={"start": start, "end": end, "department_id": self.depts["Ads Management"]["id"]},
+        )
+        self.assertEqual(foreign_department.status_code, 403)
+        foreign_user = self.ann_c.get(
+            "/api/reports/overview",
+            params={"start": start, "end": end, "user_id": self.cy["id"]},
+        )
+        self.assertEqual(foreign_user.status_code, 403)
+        self.assertEqual(
+            self.cy_c.get("/api/reports/overview", params={"start": start, "end": end}).status_code,
+            403,
+        )
+
     def test_comments_notify_assignees_and_still_track_unread(self):
         task = self._create(assignee_ids=[self.ann["id"], self.bob["id"]])
         self.ann_c.post("/api/notifications/read-all")
@@ -280,10 +326,11 @@ class DepartmentWorkspaceTests(unittest.TestCase):
             set(json.loads(comment["mentioned_user_ids"])),
             {self.cy["id"], self.bob["id"]},
         )
-        for client in (self.cy_c, self.bob_c):
-            notifications = client.get("/api/notifications").json()
-            self.assertEqual(notifications["unread_count"], 1)
-            self.assertEqual(notifications["items"][0]["notification_type"], "mention")
+        self.assertEqual(self.cy_c.get("/api/notifications").json()["items"], [])
+        self.assertEqual(self.cy_c.get(f"/api/tasks/{task['id']}").status_code, 404)
+        notifications = self.bob_c.get("/api/notifications").json()
+        self.assertEqual(notifications["unread_count"], 1)
+        self.assertEqual(notifications["items"][0]["notification_type"], "mention")
 
     def test_time_logs_belong_to_assignee_actor_with_department(self):
         task = self._create()
@@ -316,7 +363,7 @@ class DepartmentWorkspaceTests(unittest.TestCase):
         self.ann_c.post(f"/api/tasks/{task['id']}/comments", json={"content": "history"})
         res = self.sa.delete(f"/api/departments/{self.writing['id']}/members/{self.ann['id']}")
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(self.ann_c.get(f"/api/tasks/{task['id']}").status_code, 200)
+        self.assertEqual(self.ann_c.get(f"/api/tasks/{task['id']}").status_code, 404)
         self.assertEqual(len(db.list_task_comments(task["id"])), 1)
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_time_entries").fetchone()[0], 1)

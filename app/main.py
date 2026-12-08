@@ -228,6 +228,7 @@ class MasterPlanRowIn(BaseModel):
     graphics_request_status: str = Field(default="", max_length=120)
     social_scheduling_due_date_iso: str = Field(default="", max_length=10)
     social_scheduling_issue: str = Field(default="", max_length=500)
+    due_date_change_reason: str = Field(default="", max_length=1000)
 
 
 class MasterPlanDeleteIn(BaseModel):
@@ -1640,6 +1641,20 @@ def _visible_task(user: dict[str, Any], task_id: str) -> dict[str, Any]:
     return task
 
 
+def _visible_notification(user: dict[str, Any], notification_id: str) -> dict[str, Any]:
+    notification = db.get_notification(notification_id, str(user["id"]))
+    if not notification:
+        raise HTTPException(404, "Notification not found")
+    if notification.get("task_id"):
+        _visible_task(user, str(notification["task_id"]))
+    if notification.get("notification_type") == "announcement" and not any(
+        str(item["id"]) == str(notification.get("source_id"))
+        for item in db.list_announcements(user)
+    ):
+        raise HTTPException(404, "Notification not found")
+    return notification
+
+
 def _validate_approver(approver_user_id: Optional[str], actor_id: str) -> Optional[dict[str, Any]]:
     if not approver_user_id:
         return None
@@ -2400,9 +2415,24 @@ def reports_overview(
     priority: Optional[str] = None,
     completion: Optional[str] = None,
 ) -> dict[str, Any]:
-    actor = auth.require_super_admin(request)
+    actor = auth.require_user(request)
     if completion not in (None, "", "completed", "pending"):
         raise HTTPException(422, "completion must be completed or pending")
+    if not auth.is_super_admin(actor):
+        department_ids = set(db.user_department_ids(str(actor["id"])))
+        if not department_ids:
+            raise HTTPException(403, "Department membership required")
+        if department_id and department_id not in department_ids:
+            raise HTTPException(403, "You can only report on your departments")
+        if user_id:
+            authorized_user_ids = {
+                str(member["id"])
+                for dept_id in department_ids
+                for member in db.list_department_members(dept_id)
+                if member.get("status") == "active"
+            }
+            if user_id not in authorized_user_ids:
+                raise HTTPException(403, "You can only report on department members")
     event_scope = _event_task_scope(event_id, actor)
     business_ids = event_scope[0] if event_scope else None
     if business_id:
@@ -2599,6 +2629,33 @@ def add_task_comment(
     return comment
 
 
+@app.put("/api/tasks/{task_id}/comments/{comment_id}")
+def edit_task_comment(
+    request: Request,
+    task_id: str,
+    comment_id: str,
+    body: TaskCommentIn,
+) -> dict[str, Any]:
+    user = auth.require_user(request)
+    task = _visible_task(user, task_id)
+    comment = next(
+        (row for row in db.list_task_comments(task_id) if row["id"] == comment_id),
+        None,
+    )
+    if not comment:
+        raise HTTPException(404, "Comment not found")
+    is_author = str(comment["author_user_id"]) == str(user["id"])
+    if not is_author and not auth.can_manage_tasks(user):
+        raise HTTPException(403, "You can only edit your own comments")
+    content = body.content.strip()
+    if not content:
+        raise HTTPException(422, "Comment cannot be empty")
+    updated = db.edit_task_comment(task_id, comment_id, str(user["id"]), content)
+    if not updated:
+        raise HTTPException(404, "Comment not found")
+    return updated
+
+
 @app.get("/api/announcements")
 def announcements(request: Request) -> list[dict[str, Any]]:
     user = auth.require_user(request)
@@ -2704,13 +2761,13 @@ def read_announcement(request: Request, announcement_id: str) -> dict[str, bool]
 @app.get("/api/notifications")
 def notifications(request: Request, filter: str = "all", limit: int = 50) -> dict[str, Any]:
     user = auth.require_user(request)
-    if filter not in ("all", "read", "unread"):
-        raise HTTPException(422, "filter must be all, read or unread")
-    rows = db.list_notifications(str(user["id"]), limit=limit, read_filter=filter)
+    if filter not in ("all", "read", "unread", "archived"):
+        raise HTTPException(422, "filter must be all, read, unread or archived")
+    rows = db.list_notifications(str(user["id"]), limit=limit, read_filter=filter, viewer=user)
     return {
         "items": rows,
-        "unread_count": db.count_unread_notifications(str(user["id"])),
-        "unread_by_type": db.count_unread_notifications_by_type(str(user["id"])),
+        "unread_count": db.count_unread_notifications(str(user["id"]), viewer=user),
+        "unread_by_type": db.count_unread_notifications_by_type(str(user["id"]), viewer=user),
         "sound_enabled": db.notification_sound_enabled(str(user["id"])),
     }
 
@@ -2718,12 +2775,13 @@ def notifications(request: Request, filter: str = "all", limit: int = 50) -> dic
 @app.post("/api/notifications/read-all")
 def read_all_notifications(request: Request) -> dict[str, Any]:
     user = auth.require_user(request)
-    return {"ok": True, "updated": db.mark_all_notifications_read(str(user["id"]))}
+    return {"ok": True, "updated": db.mark_all_notifications_read(str(user["id"]), viewer=user)}
 
 
 @app.post("/api/notifications/{notification_id}/unread")
 def unread_notification(request: Request, notification_id: str) -> dict[str, bool]:
     user = auth.require_user(request)
+    _visible_notification(user, notification_id)
     if not db.mark_notification_unread(notification_id, str(user["id"])):
         raise HTTPException(404, "Notification not found")
     return {"ok": True}
@@ -2735,9 +2793,26 @@ def read_notification(
     notification_id: str,
 ) -> dict[str, bool]:
     user = auth.require_user(request)
-    if not db.get_notification(notification_id, str(user["id"])):
-        raise HTTPException(404, "Notification not found")
+    _visible_notification(user, notification_id)
     db.mark_notification_read(notification_id, str(user["id"]))
+    return {"ok": True}
+
+
+@app.post("/api/notifications/{notification_id}/archive")
+def archive_notification(request: Request, notification_id: str) -> dict[str, bool]:
+    user = auth.require_user(request)
+    _visible_notification(user, notification_id)
+    if not db.archive_notification(notification_id, str(user["id"])):
+        raise HTTPException(404, "Notification not found")
+    return {"ok": True}
+
+
+@app.post("/api/notifications/{notification_id}/restore")
+def restore_notification(request: Request, notification_id: str) -> dict[str, bool]:
+    user = auth.require_user(request)
+    _visible_notification(user, notification_id)
+    if not db.archive_notification(notification_id, str(user["id"]), archived=False):
+        raise HTTPException(404, "Notification not found")
     return {"ok": True}
 
 
@@ -3412,13 +3487,14 @@ def save_publishing_plan_brand(
     payload: MasterPlanRowIn,
     request: Request,
 ) -> dict[str, Any]:
-    auth.require_super_admin(request)
+    actor = auth.require_super_admin(request)
     brand_name = payload.brand_name.strip()
     if not brand_name:
         raise HTTPException(422, "Brand name is required.")
 
     fields = payload.model_dump()
     fields["brand_name"] = brand_name
+    reason = str(fields.pop("due_date_change_reason", "")).strip()
     date_fields = (
         "graphics_till_date_iso",
         "planning_till_date_iso",
@@ -3435,6 +3511,24 @@ def save_publishing_plan_brand(
                 raise HTTPException(422, f"{field} must be a valid YYYY-MM-DD date.") from exc
         fields[field] = value
 
+    existing = db.get_master_plan_row(brand_name) or {}
+    due_date_changes = []
+    for field in date_fields:
+        previous_date = str(existing.get(field) or "").strip()
+        new_date = fields[field]
+        if not previous_date or previous_date == new_date:
+            continue
+        if not new_date:
+            raise HTTPException(422, f"{field} is locked and cannot be cleared.")
+        if not reason:
+            raise HTTPException(422, "A reason is required to change a locked due date.")
+        due_date_changes.append({
+            "field_name": field,
+            "previous_date": previous_date,
+            "new_date": new_date,
+            "reason": reason,
+        })
+
     row = {
         **fields,
         "graphics_till_date": fields["graphics_till_date_iso"],
@@ -3444,8 +3538,18 @@ def save_publishing_plan_brand(
         "social_scheduling_due_date": fields["social_scheduling_due_date_iso"],
         "manual_entry": True,
     }
-    db.upsert_master_plan_manual_row(row)
+    db.upsert_master_plan_manual_row(
+        row,
+        due_date_changes=due_date_changes,
+        actor_user_id=str(actor["id"]),
+    )
     return {"ok": True, "brand_name": brand_name}
+
+
+@app.get("/api/publishing-plan/brands/{brand_name}/due-date-history")
+def publishing_plan_due_date_history(request: Request, brand_name: str) -> list[dict[str, Any]]:
+    auth.require_user(request)
+    return db.list_publishing_due_date_history(brand_name)
 
 
 @app.delete("/api/publishing-plan/brands")

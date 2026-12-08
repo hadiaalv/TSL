@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261206-notifications-cleanup1" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261208-reminder-center1" />
   <link rel="stylesheet" href="/static/workspace.css?v=20261206-plan-reports-session1" />
   <link rel="stylesheet" href="/static/shell.css?v=20261127-corporate-ui1" />
   <link rel="stylesheet" href="/static/dashboard.css?v=20261206-dashboard-ui3" />
@@ -89,9 +89,8 @@
               </div>
               <div class="notification-sync">
                 <p id="notification-sync-status" role="status" aria-live="polite">Checking for updates…</p>
-                <button id="notification-desktop-enable" class="ghost mini" type="button">Enable desktop alerts</button>
               </div>
-              <p class="notification-sync-note">Checks every 10 seconds while the workspace is open. Unread alerts stay in your inbox.</p>
+              <p class="notification-sync-note">Unread alerts stay in your inbox.</p>
               <div id="notification-list"></div>
               <a id="notification-view-all" class="notification-view-all hidden" href="#notifications">View all notifications</a>
             </section>
@@ -479,14 +478,7 @@
     </main>
   </div>
 
-  <div id="pending-task-reminder" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pending-task-reminder-title">
-    <div class="modal-card">
-      <h3 id="pending-task-reminder-title">Your pending tasks</h3>
-      <p class="muted">These assigned tasks are not completed yet.</p>
-      <ul id="pending-task-reminder-list" class="pending-task-reminder-list"></ul>
-      <div class="modal-actions"><button type="button" class="primary-action" id="pending-task-reminder-close">Got it</button></div>
-    </div>
-  </div>
+  <div id="notification-toasts" class="notification-toasts" aria-live="polite" aria-label="New task reminders"></div>
 
   <div id="modal" class="modal hidden" role="dialog">
     <div class="modal-card">
@@ -606,8 +598,8 @@
   </aside>
 
   <script src="/static/emoji.js?v=20261025-emoji"></script>
-  <script src="/static/app.js?v=20261206-notifications-cleanup1"></script>
-  <script src="/static/workspace.js?v=20261206-plan-reports-session1"></script>
+  <script src="/static/app.js?v=20261208-reminder-center1"></script>
+  <script src="/static/workspace.js?v=20261208-reminder-center1"></script>
   <script src="/static/attendance.js?v=20261127-corporate-ui1"></script>
   <script src="/static/dashboard.js?v=20261206-dashboard-ui3"></script>
 </body>

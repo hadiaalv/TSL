@@ -291,6 +291,28 @@ class GoogleSheetImportTests(unittest.TestCase):
             self.employee_client.get("/api/publishing-plan").json()["brand_rows"][0]["status"],
             "Designing",
         )
+        changed_date = {**edited, "planning_due_date_iso": "2026-12-12"}
+        self.assertEqual(self.admin_client.post("/api/publishing-plan/brands", json=changed_date).status_code, 422)
+        forbidden_override = self.employee_client.post(
+            "/api/publishing-plan/brands",
+            json={**changed_date, "due_date_change_reason": "Approved schedule update"},
+        )
+        self.assertEqual(forbidden_override.status_code, 403)
+        recorded = self.admin_client.post(
+            "/api/publishing-plan/brands",
+            json={**changed_date, "due_date_change_reason": "Client approved revised launch"},
+        )
+        self.assertEqual(recorded.status_code, 200, recorded.text)
+        history = self.admin_client.get(
+            "/api/publishing-plan/brands/North%20Star/due-date-history"
+        ).json()
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["field_name"], "planning_due_date_iso")
+        self.assertEqual(history[0]["previous_date"], "2026-12-10")
+        self.assertEqual(history[0]["new_date"], "2026-12-12")
+        self.assertEqual(history[0]["reason"], "Client approved revised launch")
+        self.assertEqual(history[0]["actor_user_id"], self.admin["id"])
+        self.assertTrue(history[0]["changed_at"])
         invalid_date = {**payload, "planning_due_date_iso": "not-a-date"}
         self.assertEqual(
             self.admin_client.post(

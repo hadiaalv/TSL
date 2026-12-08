@@ -129,6 +129,41 @@ class TSLTaskCollaborationTests(unittest.TestCase):
         self.assertIn("mentioned you", mention_notification["title"])
         self.assertEqual(notifications["unread_count"], 2)
 
+    def test_user_can_edit_own_comment_and_not_other_users_comment(self):
+        assigned = self.author_client.patch(
+            f"/api/tasks/{self.task['id']}",
+            json={"assignee_ids": [self.recipient["id"]]},
+        )
+        self.assertEqual(assigned.status_code, 200)
+        other_comment = self.author_client.post(
+            f"/api/tasks/{self.task['id']}/comments",
+            json={"content": "Original author comment"},
+        ).json()
+        forbidden = self.recipient_client.put(
+            f"/api/tasks/{self.task['id']}/comments/{other_comment['id']}",
+            json={"content": "Should not be allowed"},
+        )
+        self.assertEqual(forbidden.status_code, 403)
+
+        own_comment = self.recipient_client.post(
+            f"/api/tasks/{self.task['id']}/comments",
+            json={"content": "First version"},
+        ).json()
+        edited = self.recipient_client.put(
+            f"/api/tasks/{self.task['id']}/comments/{own_comment['id']}",
+            json={"content": "Updated version"},
+        )
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(edited.json()["content"], "Updated version")
+        self.assertEqual(edited.json()["created_at"], own_comment["created_at"])
+        self.assertTrue(edited.json()["edited_at"])
+
+        notifications = self.author_client.get("/api/notifications").json()["items"]
+        edited_notice = next(item for item in notifications if item["notification_type"] == "comment_edited")
+        self.assertIn(self.task["title"], edited_notice["title"])
+        self.assertIn("Board Recipient", edited_notice["title"])
+        self.assertEqual(edited_notice["target_url"], f"/?task={self.task['id']}")
+
     def test_assigning_task_notifies_assignee_and_board_endpoints_work(self):
         response = self.author_client.patch(
             f"/api/tasks/{self.task['id']}",

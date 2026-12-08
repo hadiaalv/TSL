@@ -159,11 +159,12 @@ the app stores a signed session cookie, not the user's password. Existing
 PythonAnywhere `.env` if it is set to a shorter duration. Sign out on shared
 devices.
 
-Notifications refresh every 10 seconds across workspace pages while the user
-is signed in and has the workspace open. Optional desktop alerts can appear
-while the workspace tab is in the background after the user enables browser
-permission. This is not push delivery: alerts do not arrive after sign-out or
-when the browser/workspace is closed.
+Notifications refresh every 10 seconds across workspace pages while the user is
+signed in and has the workspace open. Task reminders appear as brief,
+non-blocking in-app toasts and remain in the persistent notification center
+until read, archived, or resolved. Reminder toasts are deduplicated across tabs;
+notifications do not arrive after sign-out or when the browser/workspace is
+closed.
 
 Super admins can permanently delete users from **Admin → Users**. Deleting a
 user removes their account, assignments, comments, attendance records, and

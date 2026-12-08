@@ -652,6 +652,7 @@ body {
 .notification-panel.hidden { display: none; }
 .notification-heading { margin-bottom: .5rem; }
 .notification-heading h2 { margin: 0; font-size: .92rem; }
+.notification-group-heading { margin: .55rem 0 .1rem; color: var(--muted); font-size: .68rem; text-transform: uppercase; }
 .sound-setting { display: inline-flex; align-items: center; gap: .3rem; color: var(--muted); font-size: .72rem; }
 .notification-item { padding: .6rem 0; border-top: 1px solid var(--line); }
 .notification-item button { width: 100%; padding: .2rem; border: 0; background: transparent; text-align: left; color: var(--ink); cursor: pointer; font: inherit; }
@@ -665,6 +666,24 @@ body {
   font-weight: 700; text-align: center; text-decoration: none;
 }
 .notification-view-all:hover { text-decoration: underline; }
+.notification-toasts {
+  position: fixed; z-index: 30; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom));
+  width: min(390px, calc(100vw - 32px)); display: grid; gap: 8px; pointer-events: none;
+}
+.reminder-toast {
+  display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-left: 4px solid var(--accent);
+  border-radius: 8px; background: #fff; color: var(--ink); box-shadow: 0 8px 26px rgba(15,23,42,.16);
+  pointer-events: auto; animation: reminder-toast-in .18s ease-out both;
+}
+.reminder-toast[data-priority="high"] { border-left-color: #dc2626; }
+.reminder-toast-copy { display: grid; gap: 4px; }
+.reminder-toast-copy strong { font-size: .82rem; }
+.reminder-toast-copy p { margin: 0; font-size: .76rem; line-height: 1.4; }
+.reminder-toast-copy time { color: var(--muted); font-size: .68rem; }
+.reminder-toast-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.reminder-toast-actions button { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); cursor: pointer; font: 600 .72rem var(--font); }
+.reminder-toast-actions button:first-child { border-color: var(--accent); color: var(--accent); }
+@keyframes reminder-toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
 .board-workspace {
   width: min(1200px, 98vw); max-height: 94vh; display: flex; flex-direction: column;
   gap: .75rem; overflow: hidden; box-shadow: 0 24px 80px rgba(15,23,42,.22);
@@ -716,6 +735,13 @@ body {
 .task-comments-toggle { margin-top: .45rem; padding: 0; border: 0; background: none; color: var(--accent); font: 600 .7rem var(--font); cursor: pointer; }
 .task-comments { display: none; margin-top: .5rem; padding-top: .45rem; border-top: 1px solid var(--line); }
 .task-comments.open { display: block; }
+.comment { padding: .5rem 0; border-bottom: 1px solid var(--line); }
+.comment > time, .comment-edited { margin-left: .35rem; color: var(--muted); font-size: .72rem; }
+.comment-edited { color: var(--accent); }
+.comment-edit-toggle { margin-left: .25rem; }
+.comment-edit-form { display: grid; gap: .4rem; margin-top: .4rem; }
+.comment-edit-form textarea { width: 100%; resize: vertical; }
+.comment-edit-form > div { display: flex; gap: .4rem; }
 .task-comment { margin: .35rem 0; font-size: .7rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-comment strong { color: var(--accent); }
 .task-comment-form { display: grid; gap: .35rem; margin-top: .4rem; }

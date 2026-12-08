@@ -34,6 +34,7 @@ class TaskReminderTests(unittest.TestCase):
         self.business = db.create_business("Reminder brand")
         self.admin_client = self._client("reminder-admin")
         self.employee_client = self._client("reminder-employee")
+        self.other_employee_client = self._client("reminder-other")
 
     def tearDown(self):
         settings.data_dir = self.old_data_dir
@@ -87,6 +88,7 @@ class TaskReminderTests(unittest.TestCase):
             0,
         )
         reminder = self.employee_client.get("/api/notifications").json()["items"][0]
+        reminder_id = reminder["id"]
         self.assertEqual(reminder["notification_type"], "task_reminder")
         self.assertIn("5 hours left", reminder["body"])
         self.assertEqual(reminder["target_url"], f"/?task={task['id']}")
@@ -95,12 +97,40 @@ class TaskReminderTests(unittest.TestCase):
             local_deadline.strftime("%b %d, %Y %I:%M %p %Z"),
             reminder["body"],
         )
+        self.assertEqual(
+            self.employee_client.post(f"/api/notifications/{reminder_id}/read").status_code,
+            200,
+        )
 
         overdue_at = deadline + timedelta(days=1, hours=3)
         self.assertEqual(db.process_task_reminders(overdue_at), 1)
-        reminders = self.employee_client.get("/api/notifications").json()["items"]
-        overdue = next(item for item in reminders if "Overdue by" in item["body"])
+        notification_data = self.employee_client.get("/api/notifications").json()
+        reminders = notification_data["items"]
+        self.assertEqual(len(reminders), 1)
+        self.assertEqual(reminders[0]["id"], reminder_id)
+        self.assertEqual(notification_data["unread_count"], 1)
+        overdue = reminders[0]
+        self.assertIn("Task overdue", overdue["title"])
         self.assertIn("1 day and 3 hours", overdue["body"])
+        self.assertEqual(
+            self.employee_client.post(f"/api/notifications/{reminder_id}/archive").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.other_employee_client.post(f"/api/notifications/{reminder_id}/restore").status_code,
+            404,
+        )
+        self.assertEqual(self.employee_client.get("/api/notifications").json()["items"], [])
+        archived = self.employee_client.get(
+            "/api/notifications", params={"filter": "archived"}
+        ).json()["items"]
+        self.assertEqual(len(archived), 1)
+        self.assertEqual(archived[0]["id"], reminder_id)
+        self.assertEqual(self.employee_client.get("/api/notifications").json()["unread_count"], 0)
+        self.assertEqual(
+            self.employee_client.post(f"/api/notifications/{reminder_id}/restore").status_code,
+            200,
+        )
 
     def test_completion_and_reassignment_stop_reminders_to_previous_assignee(self):
         completed = self._task()
@@ -108,6 +138,11 @@ class TaskReminderTests(unittest.TestCase):
         self.assertEqual(db.process_task_reminders(assigned_at + timedelta(hours=1)), 1)
         db.update_task(completed["id"], status="done", actor_user_id=self.admin["id"])
         self.assertEqual(db.process_task_reminders(assigned_at + timedelta(hours=2)), 0)
+        self.assertEqual(self.employee_client.get("/api/notifications").json()["items"], [])
+        self.assertEqual(
+            len(self.employee_client.get("/api/notifications", params={"filter": "archived"}).json()["items"]),
+            1,
+        )
         self.employee_client.post("/api/notifications/read-all")
 
         reassigned = self._task()
@@ -123,6 +158,17 @@ class TaskReminderTests(unittest.TestCase):
             db.count_unread_notifications_by_type(self.other_employee["id"]).get("task_reminder"),
             1,
         )
+
+    def test_reminder_describes_time_remaining_to_the_minute(self):
+        task = self._task()
+        assigned_at = self._assigned_at(task["id"], self.employee["id"])
+        deadline = assigned_at + timedelta(minutes=90)
+        db.update_task(task["id"], deadline=deadline.isoformat(), actor_user_id=self.admin["id"])
+
+        self.assertEqual(db.process_task_reminders(assigned_at + timedelta(hours=1)), 1)
+        reminder = self.employee_client.get("/api/notifications").json()["items"][0]
+        self.assertIn("Task due soon", reminder["title"])
+        self.assertIn("Due in 30 minutes", reminder["body"])
 
     def test_super_admin_can_configure_interval_and_operators_cannot(self):
         invalid_timezone = self.employee_client.patch(

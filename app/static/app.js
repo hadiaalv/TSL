@@ -20,6 +20,8 @@ let notificationSoundEnabled = false;
 let notificationAudioReady = false;
 let notificationRefreshPromise = null;
 let notificationPollTimer = null;
+let notificationPollHandler = null;
+let notificationVisibilityHandler = null;
 let actionToastTimer = null;
 let upcomingEventsCache = [];
 let brandWorkloadCache = [];
@@ -43,6 +45,7 @@ async function api(path, opts = {}) {
     credentials: "same-origin",
   });
   if (res.status === 401) {
+    stopNotificationPolling();
     window.location.href = "/login";
     throw new Error("Unauthorized");
   }
@@ -1564,7 +1567,6 @@ async function refreshNotificationCenter() {
   const data = await api("/api/notifications?limit=200");
   const items = data.items || [];
   notificationSoundEnabled = !!data.sound_enabled;
-  updateDesktopNotificationControl();
   setNotificationSyncStatus("success", `Live · checked ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`);
   const soundToggle = $("#notification-sound");
   if (soundToggle) soundToggle.checked = notificationSoundEnabled;
@@ -1590,15 +1592,18 @@ async function refreshNotificationCenter() {
   }
   const list = $("#notification-list");
   if (!list) return data;
-  const recentItems = items.slice(0, 5);
-  list.innerHTML = recentItems.length
-    ? recentItems.map((item) => `<article class="notification-item ${item.read_at ? "" : "unread"}" data-id="${esc(item.id)}" data-url="${esc(item.target_url || "")}">
+  const unreadItems = items.filter((item) => !item.read_at).slice(0, 5);
+  const readItems = items.filter((item) => item.read_at).slice(0, 5);
+  const renderNotificationItems = (group) => group.map((item) => `<article class="notification-item ${item.read_at ? "" : "unread"}" data-id="${esc(item.id)}" data-url="${esc(item.target_url || "")}">
         <button type="button">
           <p>${esc(item.title)}</p>
           ${item.body ? `<p class="muted">${esc(item.body)}</p>` : ""}
           <time>${esc(formatTimestamp(item.created_at))}</time>
         </button>
-      </article>`).join("")
+      </article>`).join("");
+  list.innerHTML = unreadItems.length || readItems.length
+    ? `${unreadItems.length ? `<h3 class="notification-group-heading">Unread</h3>${renderNotificationItems(unreadItems)}` : ""}
+      ${readItems.length ? `<h3 class="notification-group-heading">Recently read</h3>${renderNotificationItems(readItems)}` : ""}`
     : `<p class="muted">No notifications.</p>`;
   $("#notification-view-all")?.classList.toggle("hidden", items.length === 0);
   list.querySelectorAll(".notification-item button").forEach((button) => {
@@ -1622,8 +1627,13 @@ async function refreshNotificationCenter() {
     ? items.filter((item) => !notificationSeen.has(item.id) && !item.read_at)
     : [];
   if (newItems.length) {
-    playNotificationSound();
-    newItems.forEach(showDesktopNotification);
+    const reminderShown = newItems
+      .filter((item) => item.notification_type === "task_reminder")
+      .map(showInAppReminder)
+      .some(Boolean);
+    if (reminderShown || newItems.some((item) => item.notification_type !== "task_reminder")) {
+      playNotificationSound();
+    }
   }
   notificationSeen = currentIds;
   return data;
@@ -1636,44 +1646,58 @@ function setNotificationSyncStatus(state, message) {
   status.dataset.state = state;
 }
 
-function updateDesktopNotificationControl() {
-  const button = $("#notification-desktop-enable");
-  if (!button) return;
-  if (!("Notification" in window)) {
-    button.textContent = "Desktop alerts unavailable";
-    button.disabled = true;
-    return;
-  }
-  button.disabled = Notification.permission === "denied";
-  button.textContent = Notification.permission === "granted"
-    ? "Desktop alerts enabled"
-    : Notification.permission === "denied"
-      ? "Desktop alerts blocked in browser"
-      : "Enable desktop alerts";
-}
-
-function showDesktopNotification(item) {
-  if (!("Notification" in window) || Notification.permission !== "granted") return;
-  if (document.visibilityState === "visible" && document.hasFocus()) return;
+function showInAppReminder(item) {
+  const toastRoot = $("#notification-toasts");
+  if (!toastRoot) return false;
+  const now = Date.now();
+  let claims = {};
   try {
-    const alert = new Notification(item.title, {
-      body: item.body || "You have a new workspace notification.",
-      icon: "/public/logo.png",
-      tag: `tsl-${item.id}`,
-    });
-    alert.addEventListener("click", () => {
-      window.focus();
-      openNotificationTarget(item.target_url).catch((error) => setStatus(`Could not open notification: ${error.message}`));
-      alert.close();
-    }, { once: true });
-  } catch (error) {
-    console.warn("Could not show desktop notification:", error);
+    claims = JSON.parse(localStorage.getItem("tsl.reminder-toast-claims") || "{}");
+    claims = Object.fromEntries(Object.entries(claims).filter(([, expiresAt]) => expiresAt > now));
+    if (claims[item.id]) return false;
+    claims[item.id] = now + 24 * 60 * 60 * 1000;
+    localStorage.setItem("tsl.reminder-toast-claims", JSON.stringify(claims));
+  } catch {
+    // Continue with a per-tab toast if browser storage is unavailable.
   }
+  const toast = document.createElement("article");
+  toast.className = "reminder-toast";
+  toast.dataset.notificationId = item.id;
+  toast.dataset.priority = item.title.startsWith("Task overdue") ? "high" : "normal";
+  toast.innerHTML = `
+    <div class="reminder-toast-copy">
+      <strong>${esc(item.title)}</strong>
+      <p>${esc(item.body || "A task needs your attention.")}</p>
+      <time>${esc(formatTimestamp(item.created_at))}</time>
+    </div>
+    <div class="reminder-toast-actions">
+      <button type="button" data-open-reminder>Open task</button>
+      <button type="button" data-dismiss-reminder aria-label="Dismiss reminder">Dismiss</button>
+    </div>`;
+  toastRoot.append(toast);
+  const timeout = window.setTimeout(() => toast.remove(), 12_000);
+  toast.querySelector("[data-dismiss-reminder]").addEventListener("click", () => {
+    window.clearTimeout(timeout);
+    toast.remove();
+  });
+  toast.querySelector("[data-open-reminder]").addEventListener("click", async () => {
+    try {
+      await api(`/api/notifications/${encodeURIComponent(item.id)}/read`, { method: "POST", body: "{}" });
+      await openNotificationTarget(item.target_url);
+      await refreshNotifications();
+    } catch (error) {
+      setStatus(`Could not open reminder: ${error.message}`);
+    } finally {
+      window.clearTimeout(timeout);
+      toast.remove();
+    }
+  });
+  return true;
 }
 
 function startNotificationPolling() {
   if (notificationPollTimer) return;
-  const poll = () => {
+  notificationPollHandler = () => {
     refreshNotifications().catch((error) => {
       setNotificationSyncStatus("error", "Connection interrupted · retrying automatically");
       console.warn("Notification refresh failed:", error.message);
@@ -1682,13 +1706,29 @@ function startNotificationPolling() {
       console.warn("Announcement badge refresh failed:", error.message);
     });
   };
-  notificationPollTimer = window.setInterval(poll, NOTIFICATION_POLL_INTERVAL_MS);
-  window.addEventListener("focus", poll);
-  window.addEventListener("online", poll);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") poll();
-  });
-  poll();
+  notificationVisibilityHandler = () => {
+    if (document.visibilityState === "visible") notificationPollHandler?.();
+  };
+  notificationPollTimer = window.setInterval(notificationPollHandler, NOTIFICATION_POLL_INTERVAL_MS);
+  window.addEventListener("focus", notificationPollHandler);
+  window.addEventListener("online", notificationPollHandler);
+  document.addEventListener("visibilitychange", notificationVisibilityHandler);
+  notificationPollHandler();
+}
+
+function stopNotificationPolling() {
+  if (notificationPollTimer) window.clearInterval(notificationPollTimer);
+  notificationPollTimer = null;
+  if (notificationPollHandler) {
+    window.removeEventListener("focus", notificationPollHandler);
+    window.removeEventListener("online", notificationPollHandler);
+  }
+  if (notificationVisibilityHandler) {
+    document.removeEventListener("visibilitychange", notificationVisibilityHandler);
+  }
+  notificationPollHandler = null;
+  notificationVisibilityHandler = null;
+  $("#notification-toasts")?.replaceChildren();
 }
 
 function updateAnnouncementsBadge(announcements) {
@@ -1841,6 +1881,11 @@ function attachGlobalHandlers() {
   document.addEventListener("click", (event) => {
     if (!event.target.closest?.(".profile-wrap")) setProfileMenu(false);
     if (!event.target.closest?.(".notification-wrap")) closeNotificationPanel();
+  });
+  window.addEventListener("storage", (event) => {
+    if (event.key !== "tsl.session.logged-out" || !event.newValue) return;
+    stopNotificationPolling();
+    window.location.href = "/login";
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
@@ -2370,6 +2415,10 @@ function attachGlobalHandlers() {
   });
 
   $("#btn-logout")?.addEventListener("click", async () => {
+    stopNotificationPolling();
+    try {
+      localStorage.setItem("tsl.session.logged-out", String(Date.now()));
+    } catch { /* the server logout still invalidates the session */ }
     try {
       await api("/api/auth/logout", { method: "POST", body: "{}" });
     } catch {
@@ -3070,22 +3119,6 @@ async function initialize() {
   });
   window.addEventListener("pointerdown", unlockNotificationAudio);
   window.addEventListener("keydown", unlockNotificationAudio);
-  $("#notification-desktop-enable")?.addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    button.disabled = true;
-    try {
-      if (!("Notification" in window)) throw new Error("Desktop notifications are not supported by this browser.");
-      const permission = await Notification.requestPermission();
-      updateDesktopNotificationControl();
-      if (permission !== "granted") setNotificationSyncStatus("error", "Allow desktop alerts in your browser settings to receive them.");
-      else setNotificationSyncStatus("success", "Desktop alerts enabled for new notifications.");
-    } catch (error) {
-      setNotificationSyncStatus("error", error.message);
-      console.warn("Could not enable desktop notifications:", error);
-    } finally {
-      updateDesktopNotificationControl();
-    }
-  });
   document.addEventListener("keydown", (event) => {
     if (event.key === "/" && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "TEXTAREA") {
       event.preventDefault();

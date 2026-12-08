@@ -139,6 +139,17 @@ class AnnouncementApiTests(unittest.TestCase):
         self.assertEqual(len(self.employee_client.get("/api/announcements").json()), 1)
         self.assertEqual(self.other_client.get("/api/announcements").json(), [])
 
+        notice = self.employee_client.get("/api/notifications").json()["items"][0]
+        self.admin_client.delete(
+            f"/api/departments/{department['id']}/members/{self.employee['id']}"
+        )
+        self.assertEqual(self.employee_client.get("/api/announcements").json(), [])
+        self.assertEqual(self.employee_client.get("/api/notifications").json()["items"], [])
+        self.assertEqual(
+            self.employee_client.post(f"/api/notifications/{notice['id']}/read").status_code,
+            404,
+        )
+
     def test_delete_removes_announcement_and_its_notifications(self):
         created = self.admin_client.post(
             "/api/announcements",

@@ -339,7 +339,6 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created
                 ON notifications (recipient_user_id, created_at DESC);
-
             CREATE TABLE IF NOT EXISTS notification_preferences (
                 user_id TEXT PRIMARY KEY REFERENCES users(id),
                 sound_enabled INTEGER NOT NULL DEFAULT 0,
@@ -714,6 +713,7 @@ def _migrate_workspace(conn: sqlite3.Connection) -> None:
             "new_deadline": "TEXT",
         },
     )
+    add_columns("task_comments", {"edited_at": "TEXT"})
     add_columns(
         "approvals",
         {
@@ -753,7 +753,12 @@ def _migrate_workspace(conn: sqlite3.Connection) -> None:
             "task_id": "TEXT REFERENCES tasks(id) ON DELETE CASCADE",
             "department_id": "TEXT REFERENCES departments(id)",
             "department_name": "TEXT NOT NULL DEFAULT ''",
+            "dismissed_at": "TEXT",
         },
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_notifications_recipient_active "
+        "ON notifications (recipient_user_id, dismissed_at, read_at, created_at DESC)"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_department ON tasks(department_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_task_comments_task ON task_comments(task_id, created_at)")
@@ -986,6 +991,19 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             row_json TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS publishing_due_date_history (
+            id TEXT PRIMARY KEY,
+            brand_key TEXT NOT NULL,
+            brand_name TEXT NOT NULL,
+            field_name TEXT NOT NULL,
+            previous_date TEXT NOT NULL,
+            new_date TEXT NOT NULL,
+            actor_user_id TEXT REFERENCES users(id),
+            reason TEXT NOT NULL,
+            changed_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_publishing_due_history_brand
+            ON publishing_due_date_history(brand_key, changed_at DESC);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_google_sheet_task_source
             ON tasks(source_ref)
             WHERE source = 'google_sheet' AND source_ref != '';
@@ -2252,11 +2270,16 @@ def list_departments(
     viewer: Optional[dict[str, Any]] = None,
     include_inactive: bool = False,
 ) -> list[dict[str, Any]]:
-    """Active departments for everyone (inactive ones only on request), with task counts for `viewer`."""
+    """List departments visible to the viewer, with scoped task counts."""
     clauses = []
     params: list[Any] = []
     if not include_inactive:
         clauses.append("d.status = 'active'")
+    if viewer and viewer.get("role") != "super_admin":
+        clauses.append(
+            "d.id IN (SELECT department_id FROM department_members WHERE user_id = ?)"
+        )
+        params.append(str(viewer["id"]))
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     with connect() as conn:
         rows = [
@@ -2612,19 +2635,20 @@ def _visibility_clause(viewer: Optional[dict[str, Any]]) -> tuple[str, list[Any]
     if viewer is None or viewer.get("role") == "super_admin":
         return "", []
     user_id = str(viewer["id"])
-    assigned = (
-        "EXISTS (SELECT 1 FROM task_assignees visible_assignee "
-        "WHERE visible_assignee.task_id = t.id AND visible_assignee.user_id = ?)"
+    department_member = (
+        "EXISTS (SELECT 1 FROM department_members visible_member "
+        "WHERE visible_member.department_id = t.department_id "
+        "AND visible_member.user_id = ?)"
     )
-    if viewer.get("role") == "admin":
-        return (
-            f"(t.department_id IN (SELECT department_id FROM department_members "
-            f"WHERE user_id = ?) OR {assigned})",
-            [user_id, user_id],
-        )
-    if viewer.get("role") == "operator":
-        return f"(t.created_by = ? OR {assigned})", [user_id, user_id]
-    return "0 = 1", []
+    personal_task = (
+        "t.department_id IS NULL AND (t.created_by = ? OR EXISTS "
+        "(SELECT 1 FROM task_assignees visible_assignee "
+        "WHERE visible_assignee.task_id = t.id AND visible_assignee.user_id = ?))"
+    )
+    own_request = "(t.created_by = ? AND t.triage_status = 'pending')"
+    return f"({department_member} OR {personal_task} OR {own_request})", [
+        user_id, user_id, user_id, user_id,
+    ]
 
 
 def _time_visibility_clause(viewer: Optional[dict[str, Any]]) -> tuple[str, list[Any]]:
@@ -3240,9 +3264,33 @@ def list_master_plan_rows() -> list[dict[str, Any]]:
     return [json.loads(row["row_json"]) for row in rows]
 
 
-def upsert_master_plan_manual_row(row: dict[str, Any]) -> None:
+def get_master_plan_row(brand_name: str) -> Optional[dict[str, Any]]:
+    brand_key = " ".join(brand_name.casefold().split())
+    with connect() as conn:
+        source = conn.execute(
+            "SELECT row_json FROM master_plan_rows WHERE brand_key = ?", (brand_key,)
+        ).fetchone()
+        manual = conn.execute(
+            "SELECT row_json FROM master_plan_manual_rows WHERE brand_key = ?", (brand_key,)
+        ).fetchone()
+    row = json.loads(source["row_json"]) if source else {}
+    if manual:
+        override = json.loads(manual["row_json"])
+        if override.get("_deleted"):
+            return None
+        row.update(override)
+    return row or None
+
+
+def upsert_master_plan_manual_row(
+    row: dict[str, Any],
+    *,
+    due_date_changes: Optional[list[dict[str, str]]] = None,
+    actor_user_id: Optional[str] = None,
+) -> None:
     brand_name = str(row["brand_name"]).strip()
     brand_key = " ".join(brand_name.casefold().split())
+    now = _now()
     with connect() as conn:
         conn.execute(
             """
@@ -3253,8 +3301,38 @@ def upsert_master_plan_manual_row(row: dict[str, Any]) -> None:
                 row_json = excluded.row_json,
                 updated_at = excluded.updated_at
             """,
-            (brand_key, brand_name, json.dumps(row, ensure_ascii=False), _now()),
+            (brand_key, brand_name, json.dumps(row, ensure_ascii=False), now),
         )
+        for change in due_date_changes or []:
+            conn.execute(
+                """
+                INSERT INTO publishing_due_date_history
+                    (id, brand_key, brand_name, field_name, previous_date, new_date,
+                     actor_user_id, reason, changed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _uid(), brand_key, brand_name, change["field_name"],
+                    change["previous_date"], change["new_date"], actor_user_id,
+                    change["reason"], now,
+                ),
+            )
+
+
+def list_publishing_due_date_history(brand_name: str) -> list[dict[str, Any]]:
+    brand_key = " ".join(brand_name.casefold().split())
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT h.*, COALESCE(u.display_name, u.username, 'Unknown') AS actor_name
+            FROM publishing_due_date_history h
+            LEFT JOIN users u ON u.id = h.actor_user_id
+            WHERE h.brand_key = ?
+            ORDER BY h.changed_at DESC, h.id DESC
+            """,
+            (brand_key,),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def delete_master_plan_row(brand_name: str) -> None:
@@ -3402,10 +3480,14 @@ def _task_deadline_reminder(deadline: Optional[str], now: datetime) -> str:
         return "No deadline set"
     seconds = (_reminder_datetime(deadline) - now).total_seconds()
     if seconds >= 0:
+        if seconds < 3600:
+            minutes = max(1, int((seconds + 59) // 60))
+            return f"Due in {minutes} minute{'s' if minutes != 1 else ''}"
         hours = int(seconds // 3600)
-        if hours == 0:
-            return "Due in less than 1 hour"
         return f"{_reminder_duration(hours)} left"
+    if seconds > -3600:
+        minutes = max(1, int((abs(seconds) + 59) // 60))
+        return f"Overdue by {minutes} minute{'s' if minutes != 1 else ''}"
     hours_overdue = max(1, int(abs(seconds) // 3600))
     return f"Overdue by {_reminder_duration(hours_overdue)}"
 
@@ -3421,6 +3503,20 @@ def process_task_reminders(now: Optional[datetime] = None) -> int:
     reminder_count = 0
 
     with connect() as conn:
+        conn.execute(
+            """
+            UPDATE notifications SET dismissed_at = ?
+            WHERE notification_type = 'task_reminder' AND dismissed_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM tasks t
+                  JOIN task_assignees a ON a.task_id = t.id
+                  WHERE t.id = notifications.task_id
+                    AND a.user_id = notifications.recipient_user_id
+                    AND t.status NOT IN ('done', 'cancelled', 'archived')
+              )
+            """,
+            (now_text,),
+        )
         rows = conn.execute(
             """
             SELECT t.id, t.title, t.deadline, t.status, t.department_id,
@@ -3463,18 +3559,49 @@ def process_task_reminders(now: Optional[datetime] = None) -> int:
             if not inserted.rowcount:
                 continue
             due_text = _task_deadline_reminder(row["deadline"], current)
+            if due_text.startswith("Overdue by"):
+                reminder_title = f"Task overdue: {row['title']}"
+            elif due_text.startswith("Due in"):
+                minutes_remaining = int(due_text.split()[2])
+                urgency = "due now" if minutes_remaining <= 5 else "due soon"
+                reminder_title = f"Task {urgency}: {row['title']}"
+            elif due_text != "No deadline set":
+                reminder_title = f"Task approaching deadline: {row['title']}"
+            else:
+                reminder_title = f"Task reminder: {row['title']}"
+            department = row["department_name"] or "No department"
+            deadline_text = _format_reminder_deadline(row["deadline"], row["timezone_name"])
+            reminder_source_id = f"{row['id']}:{row['user_id']}:{row['assigned_at']}"
             conn.execute(
                 """
-                INSERT OR IGNORE INTO notifications
+                UPDATE notifications SET dismissed_at = ?
+                WHERE recipient_user_id = ? AND task_id = ?
+                  AND notification_type = 'task_reminder' AND source_id != ?
+                  AND dismissed_at IS NULL
+                """,
+                (now_text, row["user_id"], row["id"], reminder_source_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO notifications
                     (id, recipient_user_id, notification_type, source_id, title,
                      body, target_url, created_at, task_id, department_id, department_name)
                 VALUES (?, ?, 'task_reminder', ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(recipient_user_id, notification_type, source_id) DO UPDATE SET
+                    title = excluded.title,
+                    body = excluded.body,
+                    target_url = excluded.target_url,
+                    created_at = excluded.created_at,
+                    read_at = NULL,
+                    task_id = excluded.task_id,
+                    department_id = excluded.department_id,
+                    department_name = excluded.department_name
                 """,
                 (
-                    _uid(), row["user_id"], history_id,
-                    f"Task reminder: {row['title']}",
-                    f"{due_text} · {row['business_name']} · Deadline: "
-                    f"{_format_reminder_deadline(row['deadline'], row['timezone_name'])}",
+                    _uid(), row["user_id"], reminder_source_id,
+                    reminder_title,
+                    f'"{row["title"]}" for {row["business_name"]} · {department}. '
+                    f"{due_text}. Deadline: {deadline_text}.",
                     f"/?task={row['id']}", now_text, row["id"], row["department_id"],
                     row["department_name"] or "",
                 ),
@@ -4214,6 +4341,73 @@ def list_task_comments(task_id: str) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def edit_task_comment(
+    task_id: str,
+    comment_id: str,
+    actor_user_id: str,
+    content: str,
+) -> Optional[dict[str, Any]]:
+    task = get_task(task_id)
+    if not task:
+        return None
+    now = _now()
+    edit_event_id = _uid()
+    with connect() as conn:
+        actor = conn.execute(
+            "SELECT username, display_name FROM users WHERE id = ? AND status = 'active'",
+            (actor_user_id,),
+        ).fetchone()
+        comment = conn.execute(
+            "SELECT id FROM task_comments WHERE id = ? AND task_id = ?",
+            (comment_id, task_id),
+        ).fetchone()
+        if not actor or not comment:
+            return None
+        conn.execute(
+            "UPDATE task_comments SET content = ?, edited_at = ? WHERE id = ? AND task_id = ?",
+            (content, now, comment_id, task_id),
+        )
+        row = conn.execute(
+            """
+            SELECT c.*, u.username AS author_username,
+                   u.display_name AS author_display_name
+            FROM task_comments c JOIN users u ON u.id = c.author_user_id
+            WHERE c.id = ? AND c.task_id = ?
+            """,
+            (comment_id, task_id),
+        ).fetchone()
+        participants = {
+            item["user_id"]
+            for item in conn.execute(
+                "SELECT user_id FROM task_assignees WHERE task_id = ?",
+                (task_id,),
+            ).fetchall()
+        }
+        participants.update(
+            item["author_user_id"]
+            for item in conn.execute(
+                "SELECT DISTINCT author_user_id FROM task_comments WHERE task_id = ?",
+                (task_id,),
+            ).fetchall()
+        )
+        if task.get("created_by"):
+            participants.add(str(task["created_by"]))
+        actor_name = actor["display_name"] or actor["username"]
+        title = f"Comment edited on Task: {task['title']} by {actor_name}"
+        for recipient_id in participants - {actor_user_id}:
+            _insert_notification(
+                conn,
+                recipient_id=recipient_id,
+                actor_id=actor_user_id,
+                event_type="comment_edited",
+                source_id=f"{comment_id}:edit:{edit_event_id}",
+                title=title,
+                task=task,
+                now=now,
+            )
+    return row_to_dict(row)
+
+
 def create_slack_notification(
     user_id: str, source_id: str, title: str, body: str
 ) -> Optional[dict[str, Any]]:
@@ -4507,9 +4701,14 @@ def list_announcements(viewer: dict[str, Any]) -> list[dict[str, Any]]:
                 JOIN announcement_users au ON au.announcement_id = a.id AND au.user_id = ?
                 WHERE (a.publish_at IS NULL OR a.publish_at <= ?)
                   AND (a.expires_at IS NULL OR a.expires_at >= ?)
+                                    AND (a.audience != 'departments' OR EXISTS (
+                                            SELECT 1 FROM announcement_departments ad
+                                            JOIN department_members dm ON dm.department_id = ad.department_id
+                                            WHERE ad.announcement_id = a.id AND dm.user_id = ?
+                                    ))
                 ORDER BY a.pinned DESC, a.publish_at DESC
                 """,
-                (uid, _now(), _now()),
+                                (uid, _now(), _now(), uid),
             ).fetchall()
     result = [dict(r) for r in rows]
     if viewer.get("role") == "super_admin":
@@ -4526,8 +4725,17 @@ def acknowledge_announcement(announcement_id: str, user_id: str) -> bool:
             UPDATE announcement_users
             SET read_at = COALESCE(read_at, ?), acknowledged_at = COALESCE(acknowledged_at, ?)
             WHERE announcement_id = ? AND user_id = ?
+                            AND EXISTS (
+                                    SELECT 1 FROM announcements a
+                                    WHERE a.id = announcement_users.announcement_id
+                                        AND (a.audience != 'departments' OR EXISTS (
+                                                SELECT 1 FROM announcement_departments ad
+                                                JOIN department_members dm ON dm.department_id = ad.department_id
+                                                WHERE ad.announcement_id = a.id AND dm.user_id = ?
+                                        ))
+                            )
             """,
-            (now, now, announcement_id, user_id),
+                        (now, now, announcement_id, user_id, user_id),
         )
         return cur.rowcount == 1
 
@@ -4578,20 +4786,48 @@ def create_task_assignment_notification(
     return get_notification(row["id"], recipient["id"]) if row else None
 
 
+def _notification_visibility_clause(
+    viewer: Optional[dict[str, Any]],
+) -> tuple[str, list[Any]]:
+    if not viewer or viewer.get("role") == "super_admin":
+        return "", []
+    task_visibility, params = _visibility_clause(viewer)
+    return (
+        "AND (n.task_id IS NULL OR EXISTS ("
+        f"SELECT 1 FROM tasks t WHERE t.id = n.task_id AND {task_visibility})) "
+        "AND (n.notification_type != 'announcement' "
+        "OR NOT EXISTS (SELECT 1 FROM announcement_departments ad "
+        "WHERE ad.announcement_id = n.source_id) "
+        "OR EXISTS (SELECT 1 FROM announcement_departments ad "
+        "JOIN department_members dm ON dm.department_id = ad.department_id "
+        "WHERE ad.announcement_id = n.source_id AND dm.user_id = ?))",
+        [*params, str(viewer["id"])],
+    )
+
+
 def list_notifications(
     user_id: str,
     *,
     limit: int = 30,
     unread_only: bool = False,
     read_filter: str = "all",
+    viewer: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     clauses = [
         "n.recipient_user_id = ?",
-        "n.notification_type IN ('assignment', 'review', 'comment', 'mention', 'approval', 'admin', 'slack', 'task_request', "
+        "n.notification_type IN ('assignment', 'review', 'comment', 'comment_edited', 'mention', 'approval', 'admin', 'slack', 'task_request', "
         "'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement', "
         "'event', 'event_update', 'task_reminder')",
     ]
     params: list[Any] = [user_id]
+    visibility, visibility_params = _notification_visibility_clause(viewer)
+    if visibility:
+        clauses.append(visibility.removeprefix("AND "))
+        params.extend(visibility_params)
+    if read_filter == "archived":
+        clauses.append("n.dismissed_at IS NOT NULL")
+    else:
+        clauses.append("n.dismissed_at IS NULL")
     if unread_only or read_filter == "unread":
         clauses.append("n.read_at IS NULL")
     elif read_filter == "read":
@@ -4615,54 +4851,80 @@ def list_notifications(
 def mark_notification_unread(notification_id: str, user_id: str) -> bool:
     with connect() as conn:
         cursor = conn.execute(
-            "UPDATE notifications SET read_at = NULL WHERE id = ? AND recipient_user_id = ?",
+            "UPDATE notifications SET read_at = NULL WHERE id = ? AND recipient_user_id = ? AND dismissed_at IS NULL",
             (notification_id, user_id),
         )
     return cursor.rowcount == 1
 
 
-def mark_all_notifications_read(user_id: str) -> int:
+def mark_all_notifications_read(
+    user_id: str,
+    viewer: Optional[dict[str, Any]] = None,
+) -> int:
+    visibility, visibility_params = _notification_visibility_clause(viewer)
     with connect() as conn:
         cursor = conn.execute(
-            "UPDATE notifications SET read_at = ? WHERE recipient_user_id = ? AND read_at IS NULL",
-            (_now(), user_id),
+            """
+            UPDATE notifications SET read_at = ?
+            WHERE recipient_user_id = ? AND read_at IS NULL AND dismissed_at IS NULL
+              AND notification_type IN (
+                  'assignment', 'review', 'comment', 'comment_edited', 'mention', 'approval', 'admin', 'slack',
+                  'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement', 'task_request',
+                  'event', 'event_update', 'task_reminder'
+              )
+              AND id IN (
+                  SELECT n.id FROM notifications n WHERE n.recipient_user_id = ?
+                  {visibility}
+              )
+            """.format(visibility=visibility),
+            (_now(), user_id, user_id, *visibility_params),
         )
     return cursor.rowcount
 
 
-def count_unread_notifications(user_id: str) -> int:
+def count_unread_notifications(
+    user_id: str,
+    viewer: Optional[dict[str, Any]] = None,
+) -> int:
+    visibility, visibility_params = _notification_visibility_clause(viewer)
     with connect() as conn:
         row = conn.execute(
-            """
-            SELECT COUNT(*) AS total FROM notifications
-            WHERE recipient_user_id = ?
+            f"""
+            SELECT COUNT(*) AS total FROM notifications n
+            WHERE recipient_user_id = ? AND dismissed_at IS NULL
               AND notification_type IN (
-                  'assignment', 'review', 'comment', 'mention', 'approval', 'admin', 'slack',
+                  'assignment', 'review', 'comment', 'comment_edited', 'mention', 'approval', 'admin', 'slack',
                   'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement', 'task_request',
                   'event', 'event_update', 'task_reminder'
               )
               AND read_at IS NULL
+                            {visibility}
             """,
-            (user_id,),
+                        (user_id, *visibility_params),
         ).fetchone()
     return int(row["total"] if row else 0)
 
 
-def count_unread_notifications_by_type(user_id: str) -> dict[str, int]:
+def count_unread_notifications_by_type(
+    user_id: str,
+    viewer: Optional[dict[str, Any]] = None,
+) -> dict[str, int]:
+    visibility, visibility_params = _notification_visibility_clause(viewer)
     with connect() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT notification_type, COUNT(*) AS total
-            FROM notifications
-            WHERE recipient_user_id = ? AND read_at IS NULL
+            FROM notifications n
+            WHERE recipient_user_id = ? AND read_at IS NULL AND dismissed_at IS NULL
               AND notification_type IN (
-                  'assignment', 'review', 'comment', 'mention', 'approval', 'admin', 'slack',
+                  'assignment', 'review', 'comment', 'comment_edited', 'mention', 'approval', 'admin', 'slack',
                   'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement', 'task_request',
                   'event', 'event_update', 'task_reminder'
               )
+                            {visibility}
             GROUP BY notification_type
             """,
-            (user_id,),
+                        (user_id, *visibility_params),
         ).fetchall()
     return {row["notification_type"]: int(row["total"]) for row in rows}
 
@@ -4684,9 +4946,18 @@ def mark_notification_read(notification_id: str, user_id: str) -> bool:
         cursor = conn.execute(
             """
             UPDATE notifications SET read_at = ?
-            WHERE id = ? AND recipient_user_id = ? AND read_at IS NULL
+            WHERE id = ? AND recipient_user_id = ? AND read_at IS NULL AND dismissed_at IS NULL
             """,
             (_now(), notification_id, user_id),
+        )
+    return cursor.rowcount == 1
+
+
+def archive_notification(notification_id: str, user_id: str, *, archived: bool = True) -> bool:
+    with connect() as conn:
+        cursor = conn.execute(
+            "UPDATE notifications SET dismissed_at = ? WHERE id = ? AND recipient_user_id = ?",
+            (_now() if archived else None, notification_id, user_id),
         )
     return cursor.rowcount == 1
 

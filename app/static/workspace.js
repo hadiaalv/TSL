@@ -18,9 +18,9 @@
     completed: "Completed Tasks", overdue: "Overdue Tasks",
   };
   const EVENT_LABEL = {
-    assignment: "Assigned", review: "Review requested", unassignment: "Removed", reassignment: "Reassigned",
+    assignment: "Assigned", review: "Review requested", comment_edited: "Comment edited", unassignment: "Removed", reassignment: "Reassigned",
     mention: "Mentioned", comment: "New comment", approval: "Approval", admin: "Admin update",
-    event: "Event", event_update: "Event updated", task_request: "Task request",
+    event: "Event", event_update: "Event updated", task_request: "Task request", task_reminder: "Task reminder",
   };
 
   const state = {
@@ -31,12 +31,11 @@
     departments: [],
     members: [],
     businesses: [],
-    reminderShown: false,
     route: null,
     filters: { department: "", assignee: "", business: "", event: "", text: "", priority: "", status: "", due: "", overdue: false },
     tasks: [],
     events: [],
-    notifFilter: "all",
+    notifFilter: "unread",
     drawerTaskId: null,
   };
 
@@ -122,28 +121,6 @@
       toast(`Could not load events for task filters: ${error.message}`);
     }
     if (state.route) onRoute(state.route);
-    showPendingTaskReminder().catch((error) => toast(`Could not load pending-task reminders: ${error.message}`));
-  }
-
-  async function showPendingTaskReminder() {
-    if (state.reminderShown) return;
-    state.reminderShown = true;
-    const tasks = await api("/api/tasks?view=mine&limit=500");
-    if (!tasks.length) return;
-    const modal = $("#pending-task-reminder");
-    const list = $("#pending-task-reminder-list");
-    if (!modal || !list) return;
-    list.innerHTML = tasks.map((task) => `
-      <li><button type="button" data-reminder-task="${esc(task.id)}">
-        <strong>${esc(task.title)}</strong>
-        <span>${esc(task.business_name || "General")} · ${esc(task.department_name || "No department")} · ${esc(STATUS_LABEL[task.status] || task.status)}</span>
-      </button></li>`).join("");
-    modal.classList.remove("hidden");
-    $("#pending-task-reminder-close").addEventListener("click", () => modal.classList.add("hidden"), { once: true });
-    list.querySelectorAll("[data-reminder-task]").forEach((button) => button.addEventListener("click", () => {
-      modal.classList.add("hidden");
-      openTask(button.dataset.reminderTask);
-    }));
   }
 
   $("#departments-toggle")?.addEventListener("click", (event) => {
@@ -516,7 +493,20 @@
         ${task ? `<section class="drawer-comments">
           <section class="drawer-section"><h4>Activity timeline</h4><ol class="task-timeline">${events.map((event) => `<li><strong>${esc(event.event_type.replace(/_/g, " "))}</strong><time>${esc(formatTimestamp(event.created_at))}</time>${event.actor_name ? `<span>${esc(event.actor_name)}</span>` : ""}${event.event_type === "deadline_changed" ? `<span>${esc(event.previous_deadline || "No deadline")} → ${esc(event.new_deadline || "No deadline")}${event.comment ? ` · ${esc(event.comment)}` : ""}</span>` : event.comment ? `<span>${esc(event.comment)}</span>` : ""}</li>`).join("") || `<li class="muted">No activity yet.</li>`}</ol></section>
           <h4>Conversation <span class="muted">(${comments.length})</span></h4>
-          <div class="comment-list">${comments.map((c) => `<article class="comment"><strong>${esc(c.author_display_name || c.author_username)}</strong> <time>${esc(formatTimestamp(c.created_at))}</time><p>${esc(c.content).replace(/(^|\s)@([\w.-]+)/g, '$1<span class="mention">@$2</span>')}</p></article>`).join("") || `<p class="muted">No comments yet.</p>`}</div>
+          <div class="comment-list" id="task-comment-list">${comments.map((c) => {
+            const canEditComment = String(c.author_user_id) === String(state.me?.id) || canManageTask(task);
+            return `<article class="comment" data-comment-id="${esc(c.id)}">
+              <strong>${esc(c.author_display_name || c.author_username)}</strong>
+              <time>${esc(formatTimestamp(c.created_at))}</time>
+              ${c.edited_at ? `<span class="comment-edited">Edited ${esc(formatTimestamp(c.edited_at))}</span>` : ""}
+              ${canEditComment ? `<button type="button" class="ghost mini comment-edit-toggle" data-comment-edit> Edit</button>` : ""}
+              <p class="comment-content">${esc(c.content).replace(/(^|\s)@([\w.-]+)/g, '$1<span class="mention">@$2</span>')}</p>
+              ${canEditComment ? `<form class="comment-edit-form hidden" data-comment-edit-form>
+                <textarea name="content" rows="3" maxlength="2000" required>${esc(c.content)}</textarea>
+                <div><button type="submit" class="primary-action">Save</button><button type="button" class="ghost mini" data-comment-edit-cancel>Cancel</button></div>
+              </form>` : ""}
+            </article>`;
+          }).join("") || `<p class="muted">No comments yet.</p>`}</div>
           <form id="comment-form" class="comment-form">
             <div class="mention-wrap"><textarea name="content" rows="2" maxlength="2000" placeholder="Write a comment… use @ to mention" required></textarea><div id="mention-menu" class="mention-menu hidden"></div></div>
             <button type="submit" class="primary-action">Comment</button>
@@ -713,6 +703,33 @@
     };
 
     const bindComments = () => {
+      const commentList = $("#task-comment-list");
+      commentList?.querySelectorAll("[data-comment-edit]").forEach((button) => {
+        button.addEventListener("click", () => {
+          const form = button.closest(".comment").querySelector("[data-comment-edit-form]");
+          form?.classList.remove("hidden");
+          form?.elements.content.focus();
+        });
+      });
+      commentList?.querySelectorAll("[data-comment-edit-cancel]").forEach((button) => {
+        button.addEventListener("click", () => button.closest("[data-comment-edit-form]").classList.add("hidden"));
+      });
+      commentList?.querySelectorAll("[data-comment-edit-form]").forEach((editForm) => {
+        editForm.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          const content = editForm.elements.content.value.trim();
+          const commentId = editForm.closest(".comment").dataset.commentId;
+          if (!content) return;
+          try {
+            await api(`/api/tasks/${encodeURIComponent(task.id)}/comments/${encodeURIComponent(commentId)}`, json("PUT", { content }));
+            toast("Comment updated.");
+            await openTask(task.id);
+            afterChange();
+          } catch (error) {
+            toast(`Could not update comment: ${error.message}`);
+          }
+        });
+      });
       const form = $("#comment-form");
       if (!form) return;
       const area = form.content;
@@ -770,7 +787,7 @@
     const root = $("#notifications-root");
     if (!root) return;
     const data = await api(`/api/notifications?filter=${state.notifFilter}&limit=200`);
-    const tabs = ["all", "unread", "read"].map((k) => `<button type="button" class="ws-chip${state.notifFilter === k ? " active" : ""}" data-nf="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join("");
+    const tabs = ["all", "unread", "read", "archived"].map((k) => `<button type="button" class="ws-chip${state.notifFilter === k ? " active" : ""}" data-nf="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join("");
     root.innerHTML = `
       <div class="ws-head"><div><span class="eyebrow">Inbox</span><h2>Notifications <span class="count-badge">${data.unread_count} unread</span></h2></div>
         <button type="button" class="ghost" id="notif-read-all"${data.unread_count ? "" : " disabled"}>Mark all as read</button></div>
@@ -782,7 +799,8 @@
             <strong>${esc(n.title)}</strong>
             <span class="notif-meta">${n.department_name ? deptChip(n.department_id, n.department_name) : ""} <span class="muted">by ${esc(n.actor_name || "System")} · ${esc(formatTimestamp(n.created_at))}</span></span>
           </button>
-          <button type="button" class="ghost mini" data-toggle="${n.read_at ? "unread" : "read"}">${n.read_at ? "Mark unread" : "Mark read"}</button>
+          ${n.dismissed_at ? "" : `<button type="button" class="ghost mini" data-toggle="${n.read_at ? "unread" : "read"}">${n.read_at ? "Mark unread" : "Mark read"}</button>`}
+          <button type="button" class="ghost mini" data-archive="${n.dismissed_at ? "restore" : "archive"}">${n.dismissed_at ? "Restore" : "Archive"}</button>
         </article>`).join("") || `<p class="muted">Nothing here.</p>`}</div>`;
     root.querySelectorAll("[data-nf]").forEach((b) => b.addEventListener("click", () => { state.notifFilter = b.dataset.nf; renderNotifications().catch((e) => toast(e.message)); }));
     $("#notif-read-all")?.addEventListener("click", async () => {
@@ -791,7 +809,8 @@
       refreshNotifications();
     });
     root.querySelectorAll(".notif-row").forEach((row) => {
-      row.querySelector("[data-toggle]").addEventListener("click", async (e) => {
+      const readToggle = row.querySelector("[data-toggle]");
+      readToggle?.addEventListener("click", async (e) => {
         await api(`/api/notifications/${encodeURIComponent(row.dataset.id)}/${e.currentTarget.dataset.toggle}`, json("POST"));
         await renderNotifications();
         refreshNotifications();
@@ -804,6 +823,18 @@
         if (url && window.openNotificationTarget) await window.openNotificationTarget(url);
         else if (id) await openTask(id);
         renderNotifications().catch(() => {});
+      });
+    });
+    root.querySelectorAll("[data-archive]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const action = button.dataset.archive;
+        try {
+          await api(`/api/notifications/${encodeURIComponent(button.closest(".notif-row").dataset.id)}/${action}`, json("POST"));
+          await renderNotifications();
+          await refreshNotifications();
+        } catch (error) {
+          toast(`Could not ${action} notification: ${error.message}`);
+        }
       });
     });
   }
@@ -1009,6 +1040,11 @@
       <div class="master-plan-detail">
         <span>${esc(label)}</span><strong>${displayValue(value)}</strong>
       </div>`;
+    const dueField = (label, fieldName, iso, fallback) => `
+      <div class="master-plan-detail">
+        <span>${esc(label)}${iso || fallback ? '<small class="due-lock">🔒 Locked</small>' : ""}</span>
+        <strong>${due(iso, fallback)}</strong>
+      </div>`;
     const brandCards = brandRows.map((row) => {
       const meta = rowMeta(row);
       const deadlineFields = [
@@ -1051,8 +1087,8 @@
             <span>${urgency.deadlines.map((deadline) => `${esc(deadline.phase)} · ${formatPlanDate(deadline.date, deadline.date)}`).join(" / ")}</span>
           </button>` : ""}
           <div class="master-plan-card-highlights">
-            ${field("Planning due", due(row.planning_due_date_iso, row.planning_due_date))}
-            ${field("Graphics due", due(row.graphics_due_date_iso, row.graphics_due_date))}
+            ${dueField("Planning due", "planning_due_date_iso", row.planning_due_date_iso, row.planning_due_date)}
+            ${dueField("Graphics due", "graphics_due_date_iso", row.graphics_due_date_iso, row.graphics_due_date)}
             ${field("Sale status", row.sale_status)}
           </div>
           ${row.planning_date_request || row.planning_request_status ? `
@@ -1065,13 +1101,15 @@
             <summary>More details</summary>
             <div class="master-plan-details-grid">
               ${field("Graphics checked by", row.graphics_checked_by)}
-              ${field("Planning till", due(row.planning_till_date_iso, row.planning_till_date))}
-              ${field("Graphics till", due(row.graphics_till_date_iso, row.graphics_till_date))}
+              ${dueField("Planning till", "planning_till_date_iso", row.planning_till_date_iso, row.planning_till_date)}
+              ${dueField("Graphics till", "graphics_till_date_iso", row.graphics_till_date_iso, row.graphics_till_date)}
               ${field("Graphics request status", row.graphics_request_status)}
-              ${field("Social scheduling due", due(row.social_scheduling_due_date_iso, row.social_scheduling_due_date))}
+              ${dueField("Social scheduling due", "social_scheduling_due_date_iso", row.social_scheduling_due_date_iso, row.social_scheduling_due_date)}
               ${field("Scheduling notes", row.social_scheduling_issue)}
             </div>
           </details>
+          <button type="button" class="ghost mini" data-plan-history="${esc(row.brand_name)}">Due-date history</button>
+          <div class="master-plan-history hidden" data-plan-history-content="${esc(row.brand_name)}" aria-live="polite"></div>
         </article>`;
     }).join("");
 
@@ -1101,9 +1139,12 @@
           </label>
           <section><h3>Progress and sale</h3>
             <div class="master-plan-editor-fields">${editorFields.slice(0, 5).map(([name, label, type]) => `
-              <label>${esc(label)}<input name="${esc(name)}" type="${esc(type)}" ${type === "text" ? 'maxlength="500"' : ""} /></label>
+              <label>${esc(label)}${type === "date" ? '<small class="due-lock">🔒 Locked after first assignment</small>' : ""}<input name="${esc(name)}" type="${esc(type)}" ${type === "text" ? 'maxlength="500"' : ""} /></label>
             `).join("")}</div>
           </section>
+          <label class="due-date-reason">Reason for changing a locked due date
+            <input name="due_date_change_reason" maxlength="1000" placeholder="Required only when changing an assigned date" />
+          </label>
           <section><h3>Deadlines and requests</h3>
             <div class="master-plan-editor-fields">${editorFields.slice(5).map(([name, label, type]) => `
               <label>${esc(label)}<input name="${esc(name)}" type="${esc(type)}" ${type === "text" ? 'maxlength="500"' : ""} /></label>
@@ -1235,12 +1276,32 @@
         root.querySelector("#master-plan-brand-grid")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
       });
     });
+    root.querySelectorAll("[data-plan-history]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const brandName = button.dataset.planHistory;
+        const target = root.querySelector(`[data-plan-history-content="${CSS.escape(brandName)}"]`);
+        if (!target) return;
+        target.classList.remove("hidden");
+        target.innerHTML = `<span class="muted">Loading history…</span>`;
+        try {
+          const history = await api(`/api/publishing-plan/brands/${encodeURIComponent(brandName)}/due-date-history`);
+          target.innerHTML = history.length ? history.map((entry) => `
+            <p><strong>${esc(entry.field_name.replace(/_iso$/, "").replace(/_/g, " "))}</strong>
+              ${esc(entry.previous_date)} → ${esc(entry.new_date)} · ${esc(entry.actor_name)} · ${esc(formatTimestamp(entry.changed_at))}
+              <span>${esc(entry.reason)}</span></p>`).join("") : `<span class="muted">No due-date changes recorded.</span>`;
+        } catch (error) {
+          target.textContent = `Could not load due-date history: ${error.message}`;
+        }
+      });
+    });
 
     const editorDialog = $("#master-plan-editor");
     const editorForm = editorDialog?.querySelector("form");
     let editingBrand = "";
+    let editingRow = {};
     const openEditor = (row = {}) => {
       if (!editorDialog || !editorForm) return;
+      editingRow = row;
       editingBrand = row.brand_name || "";
       $("#master-plan-editor-title").textContent = editingBrand ? `Edit ${editingBrand}` : "Add a brand";
       editorForm.elements.brand_name.value = row.brand_name || "";
@@ -1261,6 +1322,7 @@
       ].forEach((name) => {
         editorForm.elements[name].value = row[name] || "";
       });
+      editorForm.elements.due_date_change_reason.value = "";
       $("#master-plan-editor-error").classList.add("hidden");
       $("#master-plan-delete")?.classList.toggle("hidden", !editingBrand);
       editorDialog.showModal();
@@ -1286,6 +1348,15 @@
       event.preventDefault();
       const payload = Object.fromEntries(new FormData(editorForm).entries());
       const errorBox = $("#master-plan-editor-error");
+      const dueDateFields = ["planning_due_date_iso", "graphics_due_date_iso", "social_scheduling_due_date_iso", "planning_till_date_iso", "graphics_till_date_iso"];
+      const changedLockedDates = dueDateFields.filter((name) => editingRow[name] && editingRow[name] !== payload[name]);
+      if (changedLockedDates.length && !window.confirm(`Change ${changedLockedDates.length} locked due date${changedLockedDates.length === 1 ? "" : "s"} for ${editingBrand}? This will be recorded in the audit history.`)) return;
+      if (changedLockedDates.length && !String(payload.due_date_change_reason || "").trim()) {
+        errorBox.textContent = "Add a reason before changing a locked due date.";
+        errorBox.classList.remove("hidden");
+        editorForm.elements.due_date_change_reason.focus();
+        return;
+      }
       try {
         await api("/api/publishing-plan/brands", json("POST", payload));
         closeEditor();
