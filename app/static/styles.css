@@ -2143,3 +2143,62 @@ table { max-width: 100%; }
 .rail { overflow-x: hidden; }
 .ws-head, .ws-filters, .ws-chips { min-width: 0; }
 .ws-chips { flex-wrap: wrap; }
+
+/* ---- Mobile usability layer (must stay last) ---- */
+@media (max-width: 820px) {
+  html, body { overscroll-behavior-y: none; }
+  body { -webkit-tap-highlight-color: transparent; }
+  button, .ws-chip, .ws-card, .sidebar-nav-link, .notif-main, summary {
+    touch-action: manipulation;
+  }
+  /* Prevent iOS auto-zoom on focus */
+  input, select, textarea, .td-title { font-size: 16px; }
+  .main { padding: .75rem; gap: .9rem; }
+  .top { margin: 0 -.75rem; padding: 10px .75rem; }
+  .top-heading { gap: .55rem; }
+  .top h1 { font-size: 1.12rem; }
+  .home-welcome, .breadcrumb { display: none; }
+  .global-search { order: 3; flex: 1 1 100%; max-width: none; margin-left: 0; }
+  .notification-wrap { order: 2; }
+  .profile-wrap { order: 4; }
+  .profile-toggle > span:not(.avatar) { display: none; }
+  .ws-head { padding: 14px; }
+  .ws-head h2 { font-size: 1.15rem; }
+  .ws-filters { padding: 8px; }
+  .ws-filters > * { flex: 1 1 130px; min-width: 0; }
+  .ws-board { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .ws-col { padding: 8px; }
+  .ws-card { padding: 10px; }
+  .notif-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .notif-main { width: 100%; }
+  .notif-row > .ghost { align-self: flex-start; }
+  .task-drawer-panel { width: 100%; max-width: 100%; padding: 12px; border-radius: 0; }
+  .drawer-grid { grid-template-columns: minmax(0, 1fr); }
+  .comment-list { max-height: 200px; }
+  .report-lists { grid-template-columns: minmax(0, 1fr); }
+  .ws-table, .attendance-table, .report-out table { min-width: 560px; }
+  .table-wrap, .report-out, .brand-events-panel { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .dashboard-widgets, .dash-grid, .kpi-grid { grid-template-columns: minmax(0, 1fr); }
+  .dash-head { padding: 14px; }
+  .dash-actions { width: 100%; }
+  .dash-actions > * { flex: 1 1 auto; }
+  .announcement-card, .announcement-form { padding: 14px; }
+  .slack-app { min-height: 420px; }
+  .timelog-entry { grid-template-columns: minmax(0, 1fr); }
+  .attendance-filters, .attendance-filters > label { width: 100%; }
+  .attendance-events li { grid-template-columns: minmax(0, 1fr); }
+  .modal-card { width: calc(100vw - 16px) !important; max-width: none !important; max-height: 92dvh; overflow-y: auto; }
+  .notification-panel { position: fixed !important; top: 56px !important; right: 8px !important; left: 8px !important; width: auto !important; max-height: 70dvh; overflow-y: auto; }
+  .global-search-results { left: 0 !important; right: 0 !important; width: auto !important; }
+  .mention-menu { max-height: 180px; overflow-y: auto; }
+}
+
+@media (max-width: 420px) {
+  .ws-head { flex-direction: column; align-items: stretch; }
+  .ws-head > div, .ws-head > button { width: 100%; }
+  .notif-row .ghost { width: 100%; }
+}

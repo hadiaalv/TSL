@@ -22,6 +22,7 @@ let notificationRefreshPromise = null;
 let notificationPollTimer = null;
 let notificationPollHandler = null;
 let notificationVisibilityHandler = null;
+let notificationEventSource = null;
 let actionToastTimer = null;
 let upcomingEventsCache = [];
 let brandWorkloadCache = [];
@@ -1744,8 +1745,41 @@ function showInAppReminder(item) {
   return true;
 }
 
+function startNotificationStream() {
+  if (notificationEventSource || typeof EventSource === "undefined") return;
+  try {
+    notificationEventSource = new EventSource("/api/notifications/stream");
+    notificationEventSource.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (data && data.type === "refresh") {
+          refreshNotifications().catch((error) => {
+            console.warn("Notification refresh failed:", error.message);
+          });
+        }
+      } catch {
+        // Ignore malformed events; the interval poll remains as fallback.
+      }
+    };
+    notificationEventSource.onerror = () => {
+      // EventSource reconnects automatically; polling covers any gap.
+    };
+  } catch (error) {
+    console.warn("Notification stream unavailable:", error.message);
+    notificationEventSource = null;
+  }
+}
+
+function stopNotificationStream() {
+  if (notificationEventSource) {
+    notificationEventSource.close();
+    notificationEventSource = null;
+  }
+}
+
 function startNotificationPolling() {
   if (notificationPollTimer) return;
+  startNotificationStream();
   notificationPollHandler = () => {
     refreshNotifications().catch((error) => {
       setNotificationSyncStatus("error", "Connection interrupted · retrying automatically");
@@ -1766,6 +1800,7 @@ function startNotificationPolling() {
 }
 
 function stopNotificationPolling() {
+  stopNotificationStream();
   if (notificationPollTimer) window.clearInterval(notificationPollTimer);
   notificationPollTimer = null;
   if (notificationPollHandler) {

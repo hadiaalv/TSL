@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import base64
+import json
 import logging
 from pathlib import Path
 import re
@@ -12,13 +13,14 @@ import sqlite3
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, MutableMapping, Optional
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -111,6 +113,35 @@ class AuthGateMiddleware:
 
 # Order: last added runs first. Session must wrap Auth so request.session exists.
 app.add_middleware(AuthGateMiddleware)
+
+
+class _StaticCacheMiddleware:
+    """Long-cache static assets (they are versioned via ?v= query strings)."""
+
+    _IMMUTABLE = ("/static/", "/public/")
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        cacheable = path.startswith(self._IMMUTABLE)
+
+        async def send_with_cache(message: MutableMapping[str, Any]) -> None:
+            if cacheable and message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.append((b"cache-control", b"public, max-age=86400"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_cache)
+
+
+app.add_middleware(_StaticCacheMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 app.add_middleware(
     SessionMiddleware,
@@ -2163,6 +2194,45 @@ def patch_task(
     )
     db.notify_task_event(task_id, "review", sorted(review_recipients), actor_id)
     db.notify_task_event(task_id, "assignment", sorted(newly_assigned - review_recipients), actor_id)
+
+    # Notify participants about other meaningful edits (title, status, notes, etc.)
+    edit_labels = {
+        "title": "title",
+        "status": "status",
+        "notes": "description",
+        "description": "description",
+        "business_id": "brand",
+        "next_follow_up": "follow-up date",
+        "waiting_on": "waiting-on",
+        "category": "category",
+        "links": "links",
+    }
+    changed = [
+        label
+        for field, label in edit_labels.items()
+        if field in fields and previous.get(field) != updated.get(field)
+    ]
+    # deadline/priority have their own dedicated notifications above, and a
+    # status change to waiting_on already notifies via the review event.
+    if requested_review:
+        changed = [label for label in changed if label != "status"]
+    if changed:
+        edit_recipients = set(updated.get("assignee_ids", []))
+        if updated.get("created_by"):
+            edit_recipients.add(str(updated["created_by"]))
+        edit_recipients -= {actor_id}
+        actor_name = actor.get("display_name") or actor.get("username") or "Someone"
+        for recipient_id in edit_recipients:
+            db.notify_user(
+                recipient_id,
+                "task_update",
+                f"{actor_name} updated {updated['title']}",
+                f"Changed: {', '.join(sorted(set(changed)))}.",
+                actor_id,
+                source_id=f"{task_id}:edit:{updated.get('updated_at')}:{recipient_id}:{uuid.uuid4().hex[:6]}",
+                task_id=task_id,
+                target_url=f"/?task={task_id}",
+            )
     return updated
 
 
@@ -2779,6 +2849,46 @@ def read_announcement(request: Request, announcement_id: str) -> dict[str, bool]
     if not db.acknowledge_announcement(announcement_id, str(user["id"])):
         raise HTTPException(404, "Announcement not found")
     return {"ok": True}
+
+
+@app.get("/api/notifications/stream")
+async def notification_stream(request: Request) -> StreamingResponse:
+    """Server-Sent Events stream: emits a refresh ping whenever the user's
+    notification inbox changes. Clients should still keep a slow poll as a
+    fallback so no notification is missed if the stream drops."""
+    user = auth.require_user(request)
+    user_id = str(user["id"])
+
+    async def events():
+        last_version: Optional[str] = None
+        ticks = 0
+        while True:
+            if await request.is_disconnected():
+                break
+            try:
+                version = await asyncio.to_thread(
+                    db.notifications_version, user_id, user
+                )
+            except Exception:
+                version = None
+            if version is not None and version != last_version:
+                last_version = version
+                payload = json.dumps({"type": "refresh", "version": version})
+                yield f"data: {payload}\n\n"
+            ticks += 1
+            if ticks % 8 == 0:
+                yield ": ping\n\n"
+            await asyncio.sleep(2)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 @app.get("/api/notifications")

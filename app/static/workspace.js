@@ -21,6 +21,8 @@
     assignment: "Assigned", review: "Review requested", comment_edited: "Comment edited", unassignment: "Removed", reassignment: "Reassigned",
     mention: "Mentioned", comment: "New comment", approval: "Approval", admin: "Admin update",
     event: "Event", event_update: "Event updated", task_request: "Task request", task_reminder: "Task reminder",
+    task_update: "Task updated", deadline: "Deadline changed", priority: "Priority changed",
+    acknowledgement: "Acknowledged", announcement: "Announcement", slack: "Slack",
   };
 
   const state = {

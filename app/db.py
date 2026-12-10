@@ -5088,6 +5088,38 @@ def count_unread_notifications_by_type(
     return {row["notification_type"]: int(row["total"]) for row in rows}
 
 
+_NOTIFICATION_TYPES = (
+    "'assignment', 'review', 'comment', 'comment_edited', 'mention', 'approval', 'admin', 'slack', "
+    "'priority', 'acknowledgement', 'task_update', 'deadline', 'announcement', 'task_request', "
+    "'event', 'event_update', 'task_reminder'"
+)
+
+
+def notifications_version(
+    user_id: str,
+    viewer: Optional[dict[str, Any]] = None,
+) -> str:
+    """Cheap fingerprint of a user's visible inbox for change detection (SSE/polling)."""
+    visibility, visibility_params = _notification_visibility_clause(viewer)
+    with connect() as conn:
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS total,
+                   COALESCE(MAX(n.created_at), '') AS latest,
+                   COALESCE(SUM(CASE WHEN n.read_at IS NULL THEN 1 ELSE 0 END), 0) AS unread,
+                   COALESCE(SUM(CASE WHEN n.dismissed_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS archived
+            FROM notifications n
+            WHERE n.recipient_user_id = ?
+              AND n.notification_type IN ({_NOTIFICATION_TYPES})
+              {visibility}
+            """,
+            (user_id, *visibility_params),
+        ).fetchone()
+    if not row:
+        return "0||0|0"
+    return f"{row['total']}|{row['latest']}|{row['unread']}|{row['archived']}"
+
+
 def get_notification(notification_id: str, user_id: str) -> Optional[dict[str, Any]]:
     with connect() as conn:
         row = conn.execute(
