@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
@@ -37,6 +38,11 @@ PROFILE_UPLOADS = Path(settings.data_dir) / "profile_photos"
 PROFILE_UPLOADS.mkdir(parents=True, exist_ok=True)
 MAX_BRAND_LOGO_BYTES = 4 * 1024 * 1024
 MAX_PROFILE_PHOTO_BYTES = 4 * 1024 * 1024
+BRAND_MANUAL_DOCUMENT_ID = "171Gh2J5JFxVk0Wk6MSV-IM7VRCRgEHlBUEIhaOLKk6U"
+BRAND_MANUAL_SOURCE_URL = (
+    "https://docs.google.com/document/d/"
+    f"{BRAND_MANUAL_DOCUMENT_ID}/edit"
+)
 
 
 class _WebhookTokenLogFilter(logging.Filter):
@@ -57,7 +63,9 @@ app = FastAPI(
     title="The Social Links",
     version="0.1.0",
 )
-_task_reminder_scheduler_task: Optional[asyncio.Task[None]] = None
+_task_reminder_scheduler_thread: Optional[threading.Thread] = None
+_task_reminder_scheduler_stop = threading.Event()
+_task_reminder_scheduler_lock = threading.Lock()
 
 
 def _google():
@@ -195,31 +203,51 @@ def startup() -> None:
         db.seed_demo_data()
 
     db.seed_ncc_brand_portfolio()
-    global _task_reminder_scheduler_task
-    if _task_reminder_scheduler_task is None or _task_reminder_scheduler_task.done():
-        _task_reminder_scheduler_task = asyncio.create_task(_run_task_reminder_scheduler())
+    global _task_reminder_scheduler_thread
+    with _task_reminder_scheduler_lock:
+        if (
+            _task_reminder_scheduler_thread is None
+            or not _task_reminder_scheduler_thread.is_alive()
+        ):
+            _task_reminder_scheduler_stop.clear()
+            _task_reminder_scheduler_thread = threading.Thread(
+                target=_run_task_reminder_scheduler,
+                name="tsl-reminder-scheduler",
+                daemon=True,
+            )
+            _task_reminder_scheduler_thread.start()
 
 
-async def _run_task_reminder_scheduler() -> None:
-    while True:
+def _run_task_reminder_scheduler() -> None:
+    while not _task_reminder_scheduler_stop.is_set():
         try:
             db.process_task_reminders()
         except Exception:
             logging.getLogger(__name__).exception("Task reminder scheduler pass failed")
-        await asyncio.sleep(60)
+        try:
+            db.process_international_day_reminders()
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "International day reminder scheduler pass failed"
+            )
+        try:
+            from app.integrations.web_push import process_web_push_outbox
+
+            process_web_push_outbox()
+        except Exception:
+            logging.getLogger(__name__).exception("Web Push delivery pass failed")
+        _task_reminder_scheduler_stop.wait(60)
 
 
 @app.on_event("shutdown")
-async def shutdown_task_reminder_scheduler() -> None:
-    global _task_reminder_scheduler_task
-    if _task_reminder_scheduler_task is None:
-        return
-    _task_reminder_scheduler_task.cancel()
-    try:
-        await _task_reminder_scheduler_task
-    except asyncio.CancelledError:
-        pass
-    _task_reminder_scheduler_task = None
+def shutdown_task_reminder_scheduler() -> None:
+    global _task_reminder_scheduler_thread
+    _task_reminder_scheduler_stop.set()
+    thread = _task_reminder_scheduler_thread
+    if thread and thread is not threading.current_thread():
+        thread.join(timeout=2)
+    if thread and not thread.is_alive():
+        _task_reminder_scheduler_thread = None
 
 
 # ── Schemas ─────────────────────────────────────────────────
@@ -264,6 +292,42 @@ class MasterPlanRowIn(BaseModel):
 
 class MasterPlanDeleteIn(BaseModel):
     brand_name: str = Field(min_length=1, max_length=160)
+
+
+class DueDateChangeRequestIn(BaseModel):
+    brand_name: str = Field(min_length=1, max_length=160)
+    field_name: str = Field(min_length=1, max_length=80)
+    new_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class WorkflowDecisionIn(BaseModel):
+    action: str = Field(pattern=r"^(approve|reject)$")
+    reason: str = Field(default="", max_length=2000)
+
+
+class VerbalTaskRequestIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(min_length=1, max_length=5000)
+    business_id: str = Field(min_length=1)
+    department_id: str = Field(min_length=1)
+    verbally_assigned_by: str = Field(min_length=1, max_length=160)
+    intended_assignee_id: str = Field(min_length=1)
+    received_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    due_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    priority: str = "P2"
+    notes: str = Field(default="", max_length=2000)
+
+
+class InternationalDayIn(BaseModel):
+    title: str = Field(min_length=1, max_length=180)
+    event_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    description: str = Field(default="", max_length=5000)
+    source_url: str = Field(default="", max_length=1000)
+    business_ids: list[str] = Field(default_factory=list, max_length=100)
+    plan_brand_names: list[str] = Field(default_factory=list, max_length=200)
+    campaign_event_ids: list[str] = Field(default_factory=list, max_length=100)
+    task_ids: list[str] = Field(default_factory=list, max_length=200)
 
 
 class BrandStarIn(BaseModel):
@@ -366,6 +430,7 @@ class TaskIn(BaseModel):
     links: list[dict[str, Any]] = Field(default_factory=list)
     requires_approval: bool = False
     approver_user_id: Optional[str] = None
+    creatives_required: int = Field(default=0, ge=0, le=10000)
 
 
 class TaskPatch(BaseModel):
@@ -386,6 +451,8 @@ class TaskPatch(BaseModel):
     links: Optional[list[dict[str, Any]]] = None
     requires_approval: Optional[bool] = None
     approver_user_id: Optional[str] = None
+    creatives_required: Optional[int] = Field(default=None, ge=0, le=10000)
+    creatives_created: Optional[int] = Field(default=None, ge=0, le=10000)
 
 
 class DepartmentIn(BaseModel):
@@ -431,6 +498,20 @@ class AnnouncementIn(BaseModel):
 
 class NotificationSoundIn(BaseModel):
     enabled: bool
+
+
+class WebPushKeysIn(BaseModel):
+    p256dh: str = Field(min_length=1, max_length=256)
+    auth: str = Field(min_length=1, max_length=128)
+
+
+class WebPushSubscriptionIn(BaseModel):
+    endpoint: str = Field(min_length=1, max_length=4096)
+    keys: WebPushKeysIn
+
+
+class WebPushUnsubscribeIn(BaseModel):
+    endpoint: str = Field(min_length=1, max_length=4096)
 
 
 class TaskReminderSettingsIn(BaseModel):
@@ -1507,6 +1588,205 @@ def delete_workspace_event(request: Request, event_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+@app.get("/api/brand-manual")
+def brand_manual(request: Request) -> dict[str, Any]:
+    auth.require_user(request)
+    cached = db.get_brand_manual_cache()
+    if not cached:
+        return {
+            "title": "Brand Manual",
+            "content": "",
+            "source_url": BRAND_MANUAL_SOURCE_URL,
+            "synced_at": None,
+            "synced_by": None,
+        }
+    return cached
+
+
+@app.post("/api/brand-manual/sync")
+def sync_brand_manual(request: Request) -> dict[str, Any]:
+    actor = auth.require_super_admin(request)
+    from app.integrations.google_drive import read_google_document
+
+    try:
+        document = read_google_document(
+            str(actor["id"]), BRAND_MANUAL_DOCUMENT_ID
+        )
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    if not document["content"].strip():
+        raise HTTPException(502, "Google Drive returned an empty Brand Manual; the cache was not changed.")
+    return db.save_brand_manual_cache(
+        document_id=BRAND_MANUAL_DOCUMENT_ID,
+        source_url=document["source_url"] or BRAND_MANUAL_SOURCE_URL,
+        title=document["title"],
+        content=document["content"],
+        synced_by=str(actor["id"]),
+    )
+
+
+def _validate_international_day_links(
+    actor: dict[str, Any],
+    body: InternationalDayIn,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    business_ids = list(dict.fromkeys(body.business_ids))
+    campaign_event_ids = list(dict.fromkeys(body.campaign_event_ids))
+    task_ids = list(dict.fromkeys(body.task_ids))
+    plan_brand_names = list(dict.fromkeys(
+        " ".join(name.strip().split()) for name in body.plan_brand_names if name.strip()
+    ))
+    available_business_ids = {str(item["id"]) for item in db.list_businesses()}
+    if not set(business_ids).issubset(available_business_ids):
+        raise HTTPException(422, "Choose only existing brands.")
+    if not auth.is_super_admin(actor) and not set(business_ids).issubset(_visible_business_ids(actor)):
+        raise HTTPException(403, "You can only link brands in your work areas.")
+    plan_names = {
+        _plan_brand_key(str(row.get("brand_name") or ""))
+        for row in [*db.list_master_plan_rows(), *db.list_master_plan_manual_rows()]
+        if not row.get("_deleted")
+    }
+    if any(_plan_brand_key(name) not in plan_names for name in plan_brand_names):
+        raise HTTPException(422, "Choose only existing Publishing Plan brands.")
+    for event_id in campaign_event_ids:
+        event = db.get_workspace_event(event_id)
+        if not event:
+            raise HTTPException(422, "Choose only existing campaigns or events.")
+        if not auth.is_super_admin(actor) and not set(event["business_ids"]).intersection(_visible_business_ids(actor)):
+            raise HTTPException(403, "You can only link campaigns in your work areas.")
+    for task_id in task_ids:
+        _visible_task(actor, task_id)
+    return business_ids, plan_brand_names, campaign_event_ids, task_ids
+
+
+def _international_day_payload(
+    actor: dict[str, Any],
+    body: InternationalDayIn,
+) -> dict[str, Any]:
+    try:
+        event_date = date.fromisoformat(body.event_date).isoformat()
+    except ValueError as exc:
+        raise HTTPException(422, "event_date must be a valid YYYY-MM-DD date.") from exc
+    title = body.title.strip()
+    source_url = body.source_url.strip()
+    if source_url:
+        parsed = urlparse(source_url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise HTTPException(422, "Source links must use https.")
+    business_ids, plan_brand_names, campaign_event_ids, task_ids = (
+        _validate_international_day_links(actor, body)
+    )
+    return {
+        "title": title,
+        "event_date": event_date,
+        "description": body.description.strip(),
+        "source_url": source_url,
+        "source_name": "Manual",
+        "actor_user_id": str(actor["id"]),
+        "business_ids": business_ids,
+        "plan_brand_names": plan_brand_names,
+        "campaign_event_ids": campaign_event_ids,
+        "task_ids": task_ids,
+    }
+
+
+@app.get("/api/international-days")
+def international_days(
+    request: Request,
+    include_past: bool = False,
+    limit: int = Query(default=250, ge=1, le=500),
+) -> list[dict[str, Any]]:
+    actor = auth.require_user(request)
+    days = db.list_international_days(
+        from_date=None if include_past else date.today().isoformat(),
+        limit=limit,
+    )
+    visible_business_ids = (
+        set() if auth.is_super_admin(actor) else _visible_business_ids(actor)
+    )
+    for item in days:
+        item["days_remaining"] = (
+            date.fromisoformat(item["event_date"]) - date.today()
+        ).days
+        if not auth.is_super_admin(actor):
+            visible_brands = [
+                (value, name)
+                for value, name in zip(item["business_ids"], item["business_names"])
+                if value in visible_business_ids
+            ]
+            item["business_ids"] = [value for value, _ in visible_brands]
+            item["business_names"] = [name for _, name in visible_brands]
+            visible_task_ids = []
+            for task_id in item["task_ids"]:
+                try:
+                    _visible_task(actor, task_id)
+                    visible_task_ids.append(task_id)
+                except HTTPException:
+                    continue
+            item["task_ids"] = visible_task_ids
+            visible_campaign_ids = []
+            for event_id in item["campaign_event_ids"]:
+                event = db.get_workspace_event(event_id)
+                if event and set(event["business_ids"]).intersection(visible_business_ids):
+                    visible_campaign_ids.append(event_id)
+            item["campaign_event_ids"] = visible_campaign_ids
+    return days
+
+
+@app.post("/api/international-days/sync")
+def sync_international_days(request: Request) -> dict[str, Any]:
+    auth.require_roles(request, "admin", "super_admin")
+    from app.integrations.un_observances import fetch_upcoming_observances
+
+    try:
+        items = fetch_upcoming_observances()
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return {
+        **db.upsert_international_day_sources(items),
+        "total": len(items),
+        "source": "United Nations",
+    }
+
+
+@app.post("/api/international-days")
+def create_international_day(
+    request: Request,
+    body: InternationalDayIn,
+) -> dict[str, Any]:
+    actor = auth.require_roles(request, "admin", "super_admin")
+    payload = _international_day_payload(actor, body)
+    try:
+        day = db.save_international_day(**payload)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return day or {}
+
+
+@app.patch("/api/international-days/{day_id}")
+def update_international_day(
+    request: Request,
+    day_id: str,
+    body: InternationalDayIn,
+) -> dict[str, Any]:
+    actor = auth.require_roles(request, "admin", "super_admin")
+    payload = _international_day_payload(actor, body)
+    try:
+        day = db.save_international_day(day_id=day_id, **payload)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not day:
+        raise HTTPException(404, "Only manually-added international days can be edited.")
+    return day
+
+
+@app.delete("/api/international-days/{day_id}")
+def delete_international_day(request: Request, day_id: str) -> dict[str, bool]:
+    auth.require_roles(request, "admin", "super_admin")
+    if not db.delete_manual_international_day(day_id):
+        raise HTTPException(404, "Only manually-added international days can be deleted.")
+    return {"ok": True}
+
+
 @app.get("/api/activity")
 def recent_activity(request: Request) -> list[dict[str, Any]]:
     return db.list_recent_activity(viewer=auth.require_user(request))
@@ -1679,6 +1959,20 @@ def _check_assignment(department_id: Optional[str], assignee_ids: list[str]) -> 
         return db.validate_task_assignees(department_id, assignee_ids)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
+
+
+def _is_graphics_task(task_or_fields: dict[str, Any]) -> bool:
+    department_id = task_or_fields.get("department_id")
+    if not department_id:
+        return False
+    department = db.get_department(str(department_id))
+    name = str(
+        (department or {}).get("name")
+        or task_or_fields.get("department_name")
+        or task_or_fields.get("department_slug")
+        or ""
+    )
+    return "graphic" in name.casefold()
 
 
 def _general_business_id() -> str:
@@ -1867,12 +2161,15 @@ def create_task(
     if not is_employee_request and not auth.can_manage_tasks(actor):
         raise HTTPException(403, "Insufficient role permissions")
     fields = body.model_dump()
+    creatives_required = int(fields.pop("creatives_required", 0) or 0)
     approver_name = body.approver_name.strip()
     fields.pop("approver_name")
     requires_approval = bool(fields.pop("requires_approval", False))
     approver_user_id = fields.pop("approver_user_id", None)
     triage_status = "pending" if is_employee_request else "approved"
     if is_employee_request:
+        if creatives_required:
+            raise HTTPException(403, "Only task managers can set required creative counts")
         if requires_approval or approver_user_id or approver_name:
             raise HTTPException(403, "Only task managers can assign work approvals")
         if not body.department_id or body.department_id not in db.user_department_ids(str(actor["id"])):
@@ -1897,6 +2194,8 @@ def create_task(
             raise HTTPException(422, "Choose one of your departments for this task")
         if body.department_id not in db.user_department_ids(str(actor["id"])):
             raise HTTPException(403, "You can only create tasks in your departments")
+    if creatives_required and not _is_graphics_task({"department_id": body.department_id}):
+        raise HTTPException(422, "Creative targets can only be set for Graphics department tasks")
     requested_assignee_ids = (
         [str(actor["id"])] if is_employee_request else body.assignee_ids
     )
@@ -1908,6 +2207,7 @@ def create_task(
     fields.pop("owner", None)
     task = db.create_task(
         **fields,
+        creatives_required=creatives_required,
         actor_user_id=str(actor["id"]),
         triage_status=triage_status,
     )
@@ -1980,6 +2280,150 @@ def create_task(
     return db.get_task(task["id"]) or task
 
 
+@app.get("/api/verbal-task-requests")
+def verbal_task_requests(
+    request: Request,
+    status: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    actor = auth.require_user(request)
+    if status not in (None, "", "pending", "approved", "rejected"):
+        raise HTTPException(422, "Invalid request status.")
+    rows = db.list_verbal_task_requests(status=status or None)
+    if auth.is_super_admin(actor):
+        return rows
+    departments = set(db.user_department_ids(str(actor["id"])))
+    departments.update(db.led_department_ids(str(actor["id"])))
+    if auth.can_manage_tasks(actor):
+        return [row for row in rows if row["department_id"] in departments]
+    return [
+        row for row in rows
+        if row["requested_by"] == str(actor["id"])
+        or (
+            row["status"] == "pending"
+            and row["department_id"] in db.led_department_ids(str(actor["id"]))
+        )
+    ]
+
+
+@app.post("/api/verbal-task-requests")
+def create_verbal_task_request(
+    request: Request,
+    body: VerbalTaskRequestIn,
+) -> dict[str, Any]:
+    actor = auth.require_roles(request, "operator")
+    title = body.title.strip()
+    description = body.description.strip()
+    verbally_assigned_by = body.verbally_assigned_by.strip()
+    if not title or not description or not verbally_assigned_by:
+        raise HTTPException(422, "Task title, description, and verbal assigner are required.")
+    if body.priority not in db.PRIORITIES:
+        raise HTTPException(422, "Choose a valid priority.")
+    try:
+        received = date.fromisoformat(body.received_date)
+        due = date.fromisoformat(body.due_date) if body.due_date else None
+    except ValueError as exc:
+        raise HTTPException(422, "Received and due dates must be valid YYYY-MM-DD dates.") from exc
+    if due and due < received:
+        raise HTTPException(422, "Due date cannot be before the received date.")
+    if body.department_id not in db.user_department_ids(str(actor["id"])):
+        raise HTTPException(403, "Choose one of your departments.")
+    department = db.get_department(body.department_id)
+    if not department or department["status"] != "active":
+        raise HTTPException(422, "Choose an active department.")
+    _require_business_access(actor, body.business_id)
+    try:
+        assignee_ids = _check_assignment(body.department_id, [body.intended_assignee_id])
+    except HTTPException as exc:
+        raise HTTPException(422, str(exc.detail)) from exc
+    if len(assignee_ids) != 1:
+        raise HTTPException(422, "Choose an active assignee in this department.")
+    result = db.create_verbal_task_request(
+        title=title,
+        description=description,
+        business_id=body.business_id,
+        department_id=body.department_id,
+        verbally_assigned_by=verbally_assigned_by,
+        intended_assignee_id=body.intended_assignee_id,
+        received_date=received.isoformat(),
+        due_date=due.isoformat() if due else None,
+        priority=body.priority,
+        notes=body.notes.strip(),
+        requested_by=str(actor["id"]),
+    )
+    lead_id = department.get("lead_user_id")
+    message = (
+        f"{actor.get('display_name') or actor['username']} submitted a verbally "
+        f"assigned task for {result['intended_assignee_name']}."
+    )
+    if lead_id and str(lead_id) != str(actor["id"]):
+        db.notify_user(
+            str(lead_id),
+            "task_request",
+            f"Verbal task request needs review: {title}",
+            message,
+            str(actor["id"]),
+            source_id=f"verbal-task-request:{result['id']}:pending",
+            target_url="/#requests",
+        )
+    else:
+        db.notify_super_admins(
+            "task_request",
+            f"Verbal task request needs review: {title}",
+            message,
+            str(actor["id"]),
+            source_id=f"verbal-task-request:{result['id']}:pending",
+            target_url="/#requests",
+        )
+    return result
+
+
+@app.post("/api/verbal-task-requests/{request_id}/decision")
+def decide_verbal_task_request(
+    request: Request,
+    request_id: str,
+    body: WorkflowDecisionIn,
+) -> dict[str, Any]:
+    actor = auth.require_user(request)
+    existing = db.get_verbal_task_request(request_id)
+    if not existing:
+        raise HTTPException(404, "Verbal task request not found.")
+    department_id = str(existing["department_id"])
+    department_manager = (
+        auth.can_manage_tasks(actor)
+        and department_id in db.user_department_ids(str(actor["id"]))
+    )
+    department_lead = department_id in db.led_department_ids(str(actor["id"]))
+    if not auth.is_super_admin(actor) and not department_manager and not department_lead:
+        raise HTTPException(403, "Only an authorized manager or department lead can decide this request.")
+    if body.action == "reject" and not body.reason.strip():
+        raise HTTPException(422, "A reason is required when rejecting a verbal task request.")
+    try:
+        result = db.decide_verbal_task_request(
+            request_id,
+            actor_user_id=str(actor["id"]),
+            action=body.action,
+            reason=body.reason.strip(),
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not result:
+        raise HTTPException(404, "Verbal task request not found.")
+    decision = "approved" if body.action == "approve" else "rejected"
+    recipients = {str(result["requested_by"]), str(result["intended_assignee_id"])}
+    for recipient_id in recipients - {str(actor["id"])}:
+        db.notify_user(
+            recipient_id,
+            "task_request",
+            f"Verbal task request {decision}: {result['title']}",
+            body.reason.strip() or "The task request was approved and added to the workspace.",
+            str(actor["id"]),
+            source_id=f"verbal-task-request:{request_id}:{decision}:{recipient_id}",
+            task_id=result.get("task_id"),
+            target_url=f"/?task={result['task_id']}" if result.get("task_id") else "/#requests",
+        )
+    return result
+
+
 @app.post("/api/tasks/{task_id}/triage")
 def triage_task_request(
     request: Request,
@@ -2043,6 +2487,17 @@ def patch_task(
         if k in body.model_fields_set and (v is not None or k in ("deadline", "next_follow_up", "department_id"))
     }
     deadline_change_reason = str(fields.pop("deadline_change_reason", "") or "").strip()
+    graphics_task = _is_graphics_task({
+        **previous,
+        "department_id": fields.get("department_id", previous.get("department_id")),
+    })
+    if "creatives_required" in fields:
+        if not auth.can_manage_tasks(actor):
+            raise HTTPException(403, "Only task managers can set required creative counts")
+        if fields["creatives_required"] and not graphics_task:
+            raise HTTPException(422, "Creative targets can only be set for Graphics department tasks")
+    if "creatives_created" in fields and not graphics_task:
+        raise HTTPException(422, "Actual creative counts are only valid for Graphics department tasks")
     if (
         "deadline" in fields
         and fields["deadline"] != previous.get("deadline")
@@ -2066,6 +2521,17 @@ def patch_task(
             raise HTTPException(422, "Choose a registered approver when approval is required")
     _validate_task_fields(fields)
     if (
+        graphics_task
+        and fields.get("status") == "done"
+        and previous.get("status") != "done"
+        and "creatives_created" not in fields
+    ):
+        raise HTTPException(422, "Enter the number of creatives created before completing this task")
+    if "creatives_created" in fields:
+        fields["creatives_created_by"] = str(actor["id"])
+        if fields.get("status", previous.get("status")) == "done":
+            fields["creatives_completed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if (
         fields.get("status") == "done"
         and not auth.can_manage_tasks(actor)
         and db.get_pending_task_approval(task_id)
@@ -2074,8 +2540,13 @@ def patch_task(
     if not auth.can_manage_tasks(actor):
         if not db.user_is_task_assignee(str(actor["id"]), task_id):
             raise HTTPException(403, "Only assignees can update this task")
-        if set(fields) - {"status", "checklist"}:
-            raise HTTPException(403, "You can only update status and checklist progress")
+        allowed_assignee_fields = {"status", "checklist"}
+        if graphics_task:
+            allowed_assignee_fields.update(
+                {"creatives_created", "creatives_created_by", "creatives_completed_at"}
+            )
+        if set(fields) - allowed_assignee_fields:
+            raise HTTPException(403, "You can only update status, checklist, and creative completion on assigned tasks")
         if "checklist" in fields:
             old = [str(i.get("text")) for i in previous.get("checklist", [])]
             if old != [i["text"] for i in fields["checklist"]]:
@@ -2959,6 +3430,62 @@ def set_notification_sound(
     return {"sound_enabled": body.enabled}
 
 
+@app.get("/api/push/config")
+def web_push_config(request: Request, endpoint: Optional[str] = None) -> dict[str, Any]:
+    user = auth.require_user(request)
+    enabled = bool(
+        settings.web_push_vapid_public_key
+        and settings.web_push_vapid_private_key
+        and settings.web_push_vapid_subject
+    )
+    return {
+        "enabled": enabled,
+        "public_key": settings.web_push_vapid_public_key if enabled else "",
+        "subscribed": bool(
+            endpoint
+            and db.has_web_push_subscription(str(user["id"]), endpoint)
+        ),
+    }
+
+
+@app.post("/api/push/subscriptions")
+def create_web_push_subscription(
+    request: Request,
+    body: WebPushSubscriptionIn,
+) -> dict[str, bool]:
+    user = auth.require_user(request)
+    if not (
+        settings.web_push_vapid_public_key
+        and settings.web_push_vapid_private_key
+        and settings.web_push_vapid_subject
+    ):
+        raise HTTPException(503, "System notifications are not configured on this server.")
+    from app.integrations.web_push import valid_push_endpoint
+
+    if not valid_push_endpoint(body.endpoint):
+        raise HTTPException(422, "Unsupported push service endpoint.")
+    try:
+        db.save_web_push_subscription(
+            str(user["id"]),
+            body.endpoint,
+            body.keys.p256dh,
+            body.keys.auth,
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True}
+
+
+@app.delete("/api/push/subscriptions")
+def delete_web_push_subscription(
+    request: Request,
+    body: WebPushUnsubscribeIn,
+) -> dict[str, bool]:
+    user = auth.require_user(request)
+    removed = db.delete_web_push_subscription(str(user["id"]), body.endpoint)
+    return {"ok": True, "removed": removed}
+
+
 @app.get("/api/approvals")
 def approvals(
     request: Request,
@@ -3724,6 +4251,107 @@ def save_publishing_plan_brand(
     return {"ok": True, "brand_name": brand_name}
 
 
+@app.get("/api/publishing-plan/due-date-requests")
+def publishing_plan_due_date_requests(
+    request: Request,
+    status: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    actor = auth.require_user(request)
+    if actor.get("role") not in ("admin", "super_admin"):
+        raise HTTPException(403, "Task manager access required.")
+    if status not in (None, "", "pending", "approved", "rejected"):
+        raise HTTPException(422, "Invalid due-date request status.")
+    return db.list_publishing_due_date_requests(
+        status=status or None,
+        requester_user_id=None if auth.is_super_admin(actor) else str(actor["id"]),
+    )
+
+
+@app.post("/api/publishing-plan/due-date-requests")
+def request_publishing_due_date_change(
+    request: Request,
+    body: DueDateChangeRequestIn,
+) -> dict[str, Any]:
+    actor = auth.require_roles(request, "admin")
+    if not body.reason.strip():
+        raise HTTPException(422, "A reason is required for a due-date change request.")
+    allowed_fields = {
+        "graphics_till_date_iso", "planning_till_date_iso",
+        "planning_due_date_iso", "graphics_due_date_iso",
+        "social_scheduling_due_date_iso",
+    }
+    if body.field_name not in allowed_fields:
+        raise HTTPException(422, "Choose a locked Publishing Plan due date.")
+    try:
+        new_date = date.fromisoformat(body.new_date).isoformat()
+    except ValueError as exc:
+        raise HTTPException(422, "new_date must be a valid YYYY-MM-DD date.") from exc
+    brand_name = body.brand_name.strip()
+    row = db.get_master_plan_row(brand_name)
+    previous_date = str((row or {}).get(body.field_name) or "").strip()
+    if not previous_date:
+        raise HTTPException(404, "The brand does not have an assigned locked due date.")
+    if new_date == previous_date:
+        raise HTTPException(422, "Choose a different date.")
+    try:
+        result = db.create_publishing_due_date_request(
+            brand_name=brand_name,
+            field_name=body.field_name,
+            previous_date=previous_date,
+            new_date=new_date,
+            requester_user_id=str(actor["id"]),
+            reason=body.reason.strip(),
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    db.notify_super_admins(
+        "approval",
+        f"Due-date change request: {brand_name}",
+        f"{actor.get('display_name') or actor['username']} requested "
+        f"{body.field_name.replace('_iso', '').replace('_', ' ')}: "
+        f"{previous_date} → {new_date}. Reason: {body.reason.strip()}",
+        str(actor["id"]),
+        source_id=f"due-date-request:{result['id']}",
+        target_url="/#publishing-plan",
+    )
+    return result
+
+
+@app.post("/api/publishing-plan/due-date-requests/{request_id}/decision")
+def decide_publishing_due_date_change(
+    request: Request,
+    request_id: str,
+    body: WorkflowDecisionIn,
+) -> dict[str, Any]:
+    actor = auth.require_super_admin(request)
+    if body.action == "reject" and not body.reason.strip():
+        raise HTTPException(422, "A reason is required when rejecting a due-date request.")
+    try:
+        result = db.decide_publishing_due_date_request(
+            request_id,
+            approver_user_id=str(actor["id"]),
+            action=body.action,
+            decision_reason=body.reason.strip(),
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not result:
+        raise HTTPException(404, "Due-date request not found.")
+    decision = "approved" if body.action == "approve" else "rejected"
+    if result.get("requester_user_id"):
+        db.notify_user(
+            str(result["requester_user_id"]),
+            "approval",
+            f"Due-date change {decision}: {result['brand_name']}",
+            f"{result['previous_date']} → {result['new_date']}. "
+            f"{body.reason.strip() or 'No additional decision note.'}",
+            str(actor["id"]),
+            source_id=f"due-date-request:{request_id}:{decision}",
+            target_url="/#publishing-plan",
+        )
+    return result
+
+
 @app.get("/api/publishing-plan/sync")
 def publishing_plan_sync(request: Request) -> dict[str, Any]:
     auth.require_user(request)
@@ -4203,6 +4831,15 @@ app.mount(
     StaticFiles(directory=str(PROFILE_UPLOADS)),
     name="profile-photos",
 )
+
+
+@app.get("/service-worker.js")
+def service_worker() -> FileResponse:
+    return FileResponse(
+        STATIC / "service-worker.js",
+        media_type="application/javascript",
+        headers={"Service-Worker-Allowed": "/"},
+    )
 
 
 @app.get("/")

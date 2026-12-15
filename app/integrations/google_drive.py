@@ -260,6 +260,8 @@ def _read_file_content(
     service: Any,
     credentials: Any,
     item: dict[str, Any],
+    *,
+    max_content_chars: Optional[int] = _MAX_CONTENT_CHARS,
 ) -> dict[str, Any]:
     from googleapiclient.discovery import build
     from googleapiclient.errors import HttpError
@@ -349,10 +351,18 @@ def _read_file_content(
         if not content.strip():
             raise ValueError("This file is empty or contains no extractable text.")
         return {
-            "content": content[:_MAX_CONTENT_CHARS],
+            "content": (
+                content[:max_content_chars]
+                if max_content_chars is not None
+                else content
+            ),
             "content_format": content_format,
             "content_truncated": (
-                len(content) > _MAX_CONTENT_CHARS or content_truncated_by_format
+                (
+                    max_content_chars is not None
+                    and len(content) > max_content_chars
+                )
+                or content_truncated_by_format
             ),
             "content_available": True,
             "content_status": "read",
@@ -941,3 +951,59 @@ def fetch_brand_drive_files(
             "truncated": False,
         }
     return matches
+
+
+def read_google_document(user_id: str, file_id: str) -> dict[str, str]:
+    """Fetch and export a Google Doc using the user's stored read-only token."""
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+
+    from app import db
+    from app.integrations.google_services import (
+        DRIVE_READ_SCOPE,
+        GoogleConnectionError,
+        load_credentials,
+    )
+
+    token = db.get_google_token(user_id)
+    if not token or not (token.get("token") or token.get("refresh_token")):
+        raise RuntimeError("Connect Google Drive before syncing the Brand Manual.")
+    if DRIVE_READ_SCOPE not in (token.get("scopes") or []):
+        raise RuntimeError("Reconnect Google and approve read-only Drive access.")
+    try:
+        credentials = load_credentials(user_id)
+    except GoogleConnectionError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if credentials is None:
+        raise RuntimeError("Connect Google Drive before syncing the Brand Manual.")
+
+    service = build("drive", "v3", credentials=credentials, cache_discovery=False)
+    try:
+        metadata = (
+            service.files()
+            .get(fileId=file_id, fields="id,name,mimeType,webViewLink")
+            .execute(num_retries=3)
+        )
+    except (HttpError, httplib2.HttpLib2Error, OSError) as exc:
+        status_code = getattr(getattr(exc, "resp", None), "status", None)
+        raise RuntimeError(_file_read_error(status_code)) from exc
+    if metadata.get("mimeType") != _DOC_MIME_TYPE:
+        raise RuntimeError("The configured Brand Manual is not a Google Doc.")
+    content = _read_file_content(
+        service, credentials, metadata, max_content_chars=200_000
+    )
+    if not content.get("content_available"):
+        raise RuntimeError(
+            content.get("content_error")
+            or "Google Drive could not read the Brand Manual."
+        )
+    if content.get("content_truncated"):
+        raise RuntimeError(
+            "The Brand Manual exceeds the 200,000-character sync limit; "
+            "the existing dashboard copy was not changed."
+        )
+    return {
+        "title": str(metadata.get("name") or "Brand Manual"),
+        "content": str(content["content"]),
+        "source_url": str(metadata.get("webViewLink") or ""),
+    }

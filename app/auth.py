@@ -25,6 +25,7 @@ PUBLIC_EXACT = {
     "/api/whatsapp/webhook",
     "/api/slack/callback",
     "/favicon.ico",
+    "/service-worker.js",
 }
 PUBLIC_PREFIXES = (
     "/static/",

@@ -405,6 +405,192 @@ def init_db() -> None:
         _migrate_schema(conn)
         _migrate_workspace(conn)
         _migrate_attendance(conn)
+        _migrate_requested_workflows(conn)
+        _migrate_web_push(conn)
+
+
+def _migrate_web_push(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            endpoint TEXT NOT NULL UNIQUE,
+            p256dh TEXT NOT NULL,
+            auth TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_web_push_subscriptions_user
+            ON web_push_subscriptions(user_id);
+
+        CREATE TABLE IF NOT EXISTS web_push_outbox (
+            id TEXT PRIMARY KEY,
+            subscription_id TEXT NOT NULL REFERENCES web_push_subscriptions(id) ON DELETE CASCADE,
+            notification_id TEXT NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            next_attempt_at TEXT NOT NULL,
+            lease_until TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            sent_at TEXT,
+            UNIQUE(subscription_id, notification_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_web_push_outbox_pending
+            ON web_push_outbox(sent_at, next_attempt_at, lease_until);
+
+        CREATE TRIGGER IF NOT EXISTS notifications_queue_web_push
+        AFTER INSERT ON notifications
+        BEGIN
+            INSERT OR IGNORE INTO web_push_outbox
+                (id, subscription_id, notification_id, created_at, next_attempt_at)
+            SELECT lower(hex(randomblob(16))), s.id, NEW.id,
+                   strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                   strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            FROM web_push_subscriptions s
+            WHERE s.user_id = NEW.recipient_user_id;
+        END;
+        """
+    )
+
+
+def _migrate_requested_workflows(conn: sqlite3.Connection) -> None:
+    """Additive tables and columns for production, event, and approval workflows."""
+    task_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+    }
+    for column, declaration in (
+        ("creatives_required", "INTEGER NOT NULL DEFAULT 0"),
+        ("creatives_created", "INTEGER NOT NULL DEFAULT 0"),
+        ("creatives_created_by", "TEXT REFERENCES users(id) ON DELETE SET NULL"),
+        ("creatives_completed_at", "TEXT"),
+        ("is_verbal_assignment", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if column not in task_cols:
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} {declaration}")
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS publishing_due_date_requests (
+            id TEXT PRIMARY KEY,
+            brand_key TEXT NOT NULL,
+            brand_name TEXT NOT NULL,
+            field_name TEXT NOT NULL,
+            previous_date TEXT NOT NULL,
+            new_date TEXT NOT NULL,
+            requester_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+            approver_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+            requester_name_snapshot TEXT NOT NULL DEFAULT '',
+            approver_name_snapshot TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'approved', 'rejected')),
+            decision_reason TEXT NOT NULL DEFAULT '',
+            requested_at TEXT NOT NULL,
+            decided_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_due_date_requests_status
+            ON publishing_due_date_requests(status, requested_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_due_date_requests_pending_field
+            ON publishing_due_date_requests(brand_key, field_name)
+            WHERE status = 'pending';
+
+        CREATE TABLE IF NOT EXISTS verbal_task_requests (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            business_id TEXT NOT NULL REFERENCES businesses(id),
+            department_id TEXT NOT NULL REFERENCES departments(id),
+            verbally_assigned_by TEXT NOT NULL,
+            intended_assignee_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+            received_date TEXT NOT NULL,
+            due_date TEXT,
+            priority TEXT NOT NULL DEFAULT 'P2',
+            notes TEXT NOT NULL DEFAULT '',
+            requested_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            requested_by_name TEXT NOT NULL DEFAULT '',
+            intended_assignee_name TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'approved', 'rejected')),
+            decision_reason TEXT NOT NULL DEFAULT '',
+            decided_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            requested_at TEXT NOT NULL,
+            decided_at TEXT,
+            task_id TEXT UNIQUE REFERENCES tasks(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_verbal_task_requests_status
+            ON verbal_task_requests(status, requested_at DESC);
+
+        CREATE TABLE IF NOT EXISTS international_days (
+            id TEXT PRIMARY KEY,
+            source_key TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            event_date TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            source_url TEXT NOT NULL DEFAULT '',
+            source_name TEXT NOT NULL DEFAULT '',
+            is_manual INTEGER NOT NULL DEFAULT 0,
+            created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_international_days_date
+            ON international_days(event_date);
+        CREATE TABLE IF NOT EXISTS international_day_brands (
+            day_id TEXT NOT NULL REFERENCES international_days(id) ON DELETE CASCADE,
+            business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+            PRIMARY KEY (day_id, business_id)
+        );
+        CREATE TABLE IF NOT EXISTS international_day_plan_brands (
+            day_id TEXT NOT NULL REFERENCES international_days(id) ON DELETE CASCADE,
+            brand_key TEXT NOT NULL,
+            brand_name TEXT NOT NULL,
+            PRIMARY KEY (day_id, brand_key)
+        );
+        CREATE TABLE IF NOT EXISTS international_day_tasks (
+            day_id TEXT NOT NULL REFERENCES international_days(id) ON DELETE CASCADE,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            PRIMARY KEY (day_id, task_id)
+        );
+        CREATE TABLE IF NOT EXISTS international_day_campaigns (
+            day_id TEXT NOT NULL REFERENCES international_days(id) ON DELETE CASCADE,
+            event_id TEXT NOT NULL REFERENCES workspace_events(id) ON DELETE CASCADE,
+            PRIMARY KEY (day_id, event_id)
+        );
+        CREATE TABLE IF NOT EXISTS brand_manual_cache (
+            cache_id INTEGER PRIMARY KEY CHECK (cache_id = 1),
+            document_id TEXT NOT NULL,
+            source_url TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL DEFAULT '',
+            synced_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            synced_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    due_request_cols = {
+        row[1] for row in conn.execute(
+            "PRAGMA table_info(publishing_due_date_requests)"
+        ).fetchall()
+    }
+    for column in ("requester_name_snapshot", "approver_name_snapshot"):
+        if column not in due_request_cols:
+            conn.execute(
+                f"ALTER TABLE publishing_due_date_requests ADD COLUMN "
+                f"{column} TEXT NOT NULL DEFAULT ''"
+            )
+    verbal_request_cols = {
+        row[1] for row in conn.execute(
+            "PRAGMA table_info(verbal_task_requests)"
+        ).fetchall()
+    }
+    for column in ("requested_by_name", "intended_assignee_name"):
+        if column not in verbal_request_cols:
+            conn.execute(
+                f"ALTER TABLE verbal_task_requests ADD COLUMN "
+                f"{column} TEXT NOT NULL DEFAULT ''"
+            )
 
 
 def _migrate_attendance(conn: sqlite3.Connection) -> None:
@@ -1962,6 +2148,241 @@ def _plan_brand_key(name: str) -> str:
     return " ".join(str(name or "").casefold().split())
 
 
+def _international_day_links(conn: sqlite3.Connection, day_ids: list[str]) -> dict[str, dict[str, list[Any]]]:
+    if not day_ids:
+        return {}
+    marks = ",".join("?" * len(day_ids))
+    result = {
+        day_id: {"business_ids": [], "business_names": [], "plan_brand_names": [],
+                 "campaign_event_ids": [], "task_ids": []}
+        for day_id in day_ids
+    }
+    for row in conn.execute(
+        f"SELECT l.day_id, b.id, b.name FROM international_day_brands l "
+        f"JOIN businesses b ON b.id = l.business_id WHERE l.day_id IN ({marks}) ORDER BY b.name",
+        day_ids,
+    ):
+        result[row["day_id"]]["business_ids"].append(row["id"])
+        result[row["day_id"]]["business_names"].append(row["name"])
+    for row in conn.execute(
+        f"SELECT day_id, brand_name FROM international_day_plan_brands "
+        f"WHERE day_id IN ({marks}) ORDER BY brand_name COLLATE NOCASE",
+        day_ids,
+    ):
+        result[row["day_id"]]["plan_brand_names"].append(row["brand_name"])
+    for row in conn.execute(
+        f"SELECT day_id, event_id FROM international_day_campaigns WHERE day_id IN ({marks})",
+        day_ids,
+    ):
+        result[row["day_id"]]["campaign_event_ids"].append(row["event_id"])
+    for row in conn.execute(
+        f"SELECT day_id, task_id FROM international_day_tasks WHERE day_id IN ({marks})",
+        day_ids,
+    ):
+        result[row["day_id"]]["task_ids"].append(row["task_id"])
+    return result
+
+
+def list_international_days(
+    *,
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    limit: int = 250,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if from_date:
+        clauses.append("event_date >= ?")
+        params.append(from_date)
+    if to_date:
+        clauses.append("event_date <= ?")
+        params.append(to_date)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, min(int(limit), 500)))
+    with connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM international_days {where} "
+            "ORDER BY event_date, title COLLATE NOCASE LIMIT ?",
+            params,
+        ).fetchall()
+        links = _international_day_links(conn, [row["id"] for row in rows])
+    return [{**dict(row), **links[row["id"]]} for row in rows]
+
+
+def upsert_international_day_sources(items: list[dict[str, str]]) -> dict[str, int]:
+    now = _now()
+    inserted = updated = 0
+    with connect() as conn:
+        for item in items:
+            existing = conn.execute(
+                "SELECT id FROM international_days WHERE source_key = ?",
+                (item["source_key"],),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO international_days
+                    (id, source_key, title, event_date, description, source_url,
+                     source_name, is_manual, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                ON CONFLICT(source_key) DO UPDATE SET
+                    title = excluded.title,
+                    event_date = excluded.event_date,
+                    description = excluded.description,
+                    source_url = excluded.source_url,
+                    source_name = excluded.source_name,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    _uid(), item["source_key"], item["title"], item["event_date"],
+                    item.get("description", ""), item.get("source_url", ""),
+                    item.get("source_name", "United Nations"), now, now,
+                ),
+            )
+            if existing:
+                updated += 1
+            else:
+                inserted += 1
+    return {"created": inserted, "updated": updated}
+
+
+def save_international_day(
+    *,
+    title: str,
+    event_date: str,
+    description: str,
+    source_url: str,
+    source_name: str,
+    actor_user_id: str,
+    business_ids: list[str],
+    plan_brand_names: list[str],
+    campaign_event_ids: list[str],
+    task_ids: list[str],
+    day_id: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    now = _now()
+    normalized_title = " ".join(title.casefold().split())
+    with connect() as conn:
+        if day_id:
+            existing = conn.execute(
+                "SELECT * FROM international_days WHERE id = ? AND is_manual = 1",
+                (day_id,),
+            ).fetchone()
+            if not existing:
+                return None
+            duplicate = conn.execute(
+                """
+                SELECT id FROM international_days
+                WHERE id != ? AND event_date = ? AND lower(trim(title)) = ?
+                """,
+                (day_id, event_date, normalized_title),
+            ).fetchone()
+            if duplicate:
+                raise ValueError("An international day with this title and date already exists.")
+            conn.execute(
+                """
+                UPDATE international_days
+                SET title = ?, event_date = ?, description = ?, source_url = ?,
+                    source_name = ?, updated_by = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (title, event_date, description, source_url, source_name, actor_user_id, now, day_id),
+            )
+        else:
+            duplicate = conn.execute(
+                """
+                SELECT id FROM international_days
+                WHERE event_date = ? AND lower(trim(title)) = ?
+                """,
+                (event_date, normalized_title),
+            ).fetchone()
+            if duplicate:
+                raise ValueError("An international day with this title and date already exists.")
+            day_id = _uid()
+            conn.execute(
+                """
+                INSERT INTO international_days
+                    (id, source_key, title, event_date, description, source_url,
+                     source_name, is_manual, created_by, updated_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                """,
+                (
+                    day_id, f"manual:{day_id}", title, event_date, description, source_url,
+                    source_name or "Manual", actor_user_id, actor_user_id, now, now,
+                ),
+            )
+        for table in (
+            "international_day_brands", "international_day_plan_brands",
+            "international_day_campaigns", "international_day_tasks",
+        ):
+            conn.execute(f"DELETE FROM {table} WHERE day_id = ?", (day_id,))
+        conn.executemany(
+            "INSERT INTO international_day_brands (day_id, business_id) VALUES (?, ?)",
+            [(day_id, value) for value in dict.fromkeys(business_ids)],
+        )
+        conn.executemany(
+            "INSERT INTO international_day_plan_brands (day_id, brand_key, brand_name) VALUES (?, ?, ?)",
+            [
+                (day_id, _plan_brand_key(value), value.strip())
+                for value in dict.fromkeys(plan_brand_names) if value.strip()
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO international_day_campaigns (day_id, event_id) VALUES (?, ?)",
+            [(day_id, value) for value in dict.fromkeys(campaign_event_ids)],
+        )
+        conn.executemany(
+            "INSERT INTO international_day_tasks (day_id, task_id) VALUES (?, ?)",
+            [(day_id, value) for value in dict.fromkeys(task_ids)],
+        )
+    return next((row for row in list_international_days(limit=500) if row["id"] == day_id), None)
+
+
+def delete_manual_international_day(day_id: str) -> bool:
+    with connect() as conn:
+        cursor = conn.execute(
+            "DELETE FROM international_days WHERE id = ? AND is_manual = 1",
+            (day_id,),
+        )
+    return cursor.rowcount == 1
+
+
+def process_international_day_reminders(now: Optional[datetime] = None) -> int:
+    today = (now or datetime.now(timezone.utc)).date()
+    through = (today + timedelta(days=2)).isoformat()
+    created = 0
+    with connect() as conn:
+        days = conn.execute(
+            """
+            SELECT id, title, event_date FROM international_days
+            WHERE event_date = ?
+            """,
+            (through,),
+        ).fetchall()
+        for day in days:
+            days_remaining = (date.fromisoformat(day["event_date"]) - today).days
+            recipients = conn.execute(
+                "SELECT id FROM users WHERE status = 'active'"
+            ).fetchall()
+            for recipient in recipients:
+                cursor = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO notifications
+                        (id, recipient_user_id, notification_type, source_id, title, body,
+                         target_url, created_at)
+                    VALUES (?, ?, 'event', ?, ?, ?, '/#calendar', ?)
+                    """,
+                    (
+                        _uid(), recipient["id"],
+                        f"international-day:{day['id']}:{day['event_date']}:2day-reminder",
+                        f"International day in {days_remaining} day(s): {day['title']}",
+                        f"{day['event_date']} · Review the linked brand, campaign, publishing plan, or task.",
+                        _now(),
+                    ),
+                )
+                created += cursor.rowcount
+    return created
+
+
 def _replace_publishing_event_brands(
     conn: sqlite3.Connection,
     event_id: str,
@@ -2611,6 +3032,8 @@ def create_task(
     requires_approval: bool = False,
     approver_user_id: Optional[str] = None,
     triage_status: str = "approved",
+    creatives_required: int = 0,
+    is_verbal_assignment: bool = False,
 ) -> dict[str, Any]:
     """Insert a task. `owner` is a legacy username; a matching user becomes the assignee."""
     tid = _uid()
@@ -2628,8 +3051,9 @@ def create_task(
             INSERT INTO tasks (
                 id, business_id, title, category, owner, priority, deadline, status,
                 next_follow_up, waiting_on, notes, source, source_ref, created_at, updated_at,
-                department_id, created_by, checklist_json, links_json, triage_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                department_id, created_by, checklist_json, links_json, triage_status,
+                creatives_required, is_verbal_assignment
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tid,
@@ -2652,6 +3076,8 @@ def create_task(
                 json.dumps(checklist or []),
                 json.dumps(links or []),
                 triage_status,
+                max(0, int(creatives_required or 0)),
+                1 if is_verbal_assignment else 0,
             ),
         )
         for user_id in ids:
@@ -2697,6 +3123,210 @@ def create_task(
     if task and task["status"] in TIMER_STATUSES:
         start_task_timer(task, actor_user_id)
     return get_task(tid)  # type: ignore
+
+
+def create_verbal_task_request(
+    *,
+    title: str,
+    description: str,
+    business_id: str,
+    department_id: str,
+    verbally_assigned_by: str,
+    intended_assignee_id: str,
+    received_date: str,
+    due_date: Optional[str],
+    priority: str,
+    notes: str,
+    requested_by: str,
+) -> dict[str, Any]:
+    request_id = _uid()
+    now = _now()
+    with connect() as conn:
+        requester = conn.execute(
+            "SELECT COALESCE(NULLIF(display_name, ''), username) AS name FROM users WHERE id = ?",
+            (requested_by,),
+        ).fetchone()
+        assignee = conn.execute(
+            "SELECT COALESCE(NULLIF(display_name, ''), username) AS name FROM users WHERE id = ?",
+            (intended_assignee_id,),
+        ).fetchone()
+        conn.execute(
+            """
+            INSERT INTO verbal_task_requests
+                (id, title, description, business_id, department_id,
+                 verbally_assigned_by, intended_assignee_id, received_date, due_date,
+                 priority, notes, requested_by, requested_by_name,
+                 intended_assignee_name, requested_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                request_id, title, description, business_id, department_id,
+                verbally_assigned_by, intended_assignee_id, received_date, due_date,
+                priority, notes, requested_by, requester["name"] if requester else "",
+                assignee["name"] if assignee else "", now,
+            ),
+        )
+    return get_verbal_task_request(request_id) or {}
+
+
+def _verbal_task_request_dict(
+    conn: sqlite3.Connection, request_id: str
+) -> Optional[dict[str, Any]]:
+    row = conn.execute(
+        """
+        SELECT r.*, b.name AS business_name, d.name AS department_name,
+               COALESCE(NULLIF(r.requested_by_name, ''), requester.display_name, requester.username, 'Unknown') AS requester_name,
+               COALESCE(NULLIF(r.intended_assignee_name, ''), assignee.display_name, assignee.username, 'Unknown') AS intended_assignee_name,
+               COALESCE(decider.display_name, decider.username, '') AS decided_by_name
+        FROM verbal_task_requests r
+        JOIN businesses b ON b.id = r.business_id
+        JOIN departments d ON d.id = r.department_id
+        LEFT JOIN users requester ON requester.id = r.requested_by
+        LEFT JOIN users assignee ON assignee.id = r.intended_assignee_id
+        LEFT JOIN users decider ON decider.id = r.decided_by
+        WHERE r.id = ?
+        """,
+        (request_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_verbal_task_request(request_id: str) -> Optional[dict[str, Any]]:
+    with connect() as conn:
+        return _verbal_task_request_dict(conn, request_id)
+
+
+def list_verbal_task_requests(
+    *,
+    status: Optional[str] = None,
+    requested_by: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status:
+        clauses.append("r.status = ?")
+        params.append(status)
+    if requested_by:
+        clauses.append("r.requested_by = ?")
+        params.append(requested_by)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT r.*, b.name AS business_name, d.name AS department_name,
+                   COALESCE(NULLIF(r.requested_by_name, ''), requester.display_name, requester.username, 'Unknown') AS requester_name,
+                   COALESCE(NULLIF(r.intended_assignee_name, ''), assignee.display_name, assignee.username, 'Unknown') AS intended_assignee_name,
+                   COALESCE(decider.display_name, decider.username, '') AS decided_by_name
+            FROM verbal_task_requests r
+            JOIN businesses b ON b.id = r.business_id
+            JOIN departments d ON d.id = r.department_id
+            LEFT JOIN users requester ON requester.id = r.requested_by
+            LEFT JOIN users assignee ON assignee.id = r.intended_assignee_id
+            LEFT JOIN users decider ON decider.id = r.decided_by
+            {where}
+            ORDER BY r.requested_at DESC, r.id DESC
+            LIMIT 500
+            """,
+            params,
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def decide_verbal_task_request(
+    request_id: str,
+    *,
+    actor_user_id: str,
+    action: str,
+    reason: str,
+) -> Optional[dict[str, Any]]:
+    if action not in ("approve", "reject"):
+        raise ValueError("Choose approve or reject.")
+    now = _now()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        request = conn.execute(
+            "SELECT * FROM verbal_task_requests WHERE id = ?",
+            (request_id,),
+        ).fetchone()
+        if not request:
+            return None
+        if request["status"] != "pending":
+            raise ValueError("This verbal task request has already been decided.")
+        if action == "approve":
+            assignee = conn.execute(
+                """
+                SELECT u.id, u.username FROM users u
+                JOIN department_members dm ON dm.user_id = u.id
+                WHERE u.id = ? AND u.status = 'active' AND dm.department_id = ?
+                """,
+                (request["intended_assignee_id"], request["department_id"]),
+            ).fetchone()
+            if not assignee:
+                raise ValueError("The intended assignee is no longer active in this department.")
+            task_id = _uid()
+            task_title = request["title"]
+            task_notes = (
+                f"{request['description']}\n\nVerbal assignment details\n"
+                f"Verbally assigned by: {request['verbally_assigned_by']}\n"
+                f"Received date: {request['received_date']}\n"
+                f"Notes: {request['notes']}"
+            ).strip()
+            conn.execute(
+                """
+                INSERT INTO tasks
+                    (id, business_id, title, category, owner, priority, deadline, status,
+                     notes, source, source_ref, created_at, updated_at, department_id,
+                     created_by, triage_status, is_verbal_assignment)
+                VALUES (?, ?, ?, 'verbal_assignment', ?, ?, ?, 'open', ?,
+                        'verbal_assignment', ?, ?, ?, ?, ?, 'approved', 1)
+                """,
+                (
+                    task_id, request["business_id"], task_title, assignee["username"],
+                    request["priority"], request["due_date"], task_notes,
+                    f"verbal-request:{request_id}", now, now, request["department_id"],
+                    actor_user_id,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO task_assignees
+                    (task_id, user_id, assigned_by, assigned_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (task_id, assignee["id"], actor_user_id, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO task_assignment_history
+                    (id, task_id, user_id, assigned_by, assigned_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (_uid(), task_id, assignee["id"], actor_user_id, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO task_events
+                    (id, task_id, actor_user_id, event_type, comment, created_at)
+                VALUES (?, ?, ?, 'created', ?, ?)
+                """,
+                (_uid(), task_id, actor_user_id, f"Approved verbal assignment request {request_id}", now),
+            )
+        else:
+            task_id = None
+        cursor = conn.execute(
+            """
+            UPDATE verbal_task_requests
+            SET status = ?, decision_reason = ?, decided_by = ?, decided_at = ?, task_id = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (
+                "approved" if action == "approve" else "rejected",
+                reason.strip(), actor_user_id, now, task_id, request_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("This verbal task request has already been decided.")
+        return _verbal_task_request_dict(conn, request_id)
 
 
 def _active_user_ids(user_ids: list[str]) -> list[str]:
@@ -3494,6 +4124,219 @@ def list_publishing_due_date_history(brand_name: str) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def get_brand_manual_cache() -> Optional[dict[str, Any]]:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM brand_manual_cache WHERE cache_id = 1"
+        ).fetchone()
+    return row_to_dict(row)
+
+
+def save_brand_manual_cache(
+    *,
+    document_id: str,
+    source_url: str,
+    title: str,
+    content: str,
+    synced_by: str,
+) -> dict[str, Any]:
+    now = _now()
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO brand_manual_cache
+                (cache_id, document_id, source_url, title, content, synced_by, synced_at, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cache_id) DO UPDATE SET
+                document_id = excluded.document_id,
+                source_url = excluded.source_url,
+                title = excluded.title,
+                content = excluded.content,
+                synced_by = excluded.synced_by,
+                synced_at = excluded.synced_at,
+                updated_at = excluded.updated_at
+            """,
+            (document_id, source_url, title, content, synced_by, now, now),
+        )
+    return get_brand_manual_cache() or {}
+
+
+def _due_date_request_dict(conn: sqlite3.Connection, request_id: str) -> Optional[dict[str, Any]]:
+    row = conn.execute(
+        """
+        SELECT r.*,
+               COALESCE(NULLIF(r.requester_name_snapshot, ''), requester.display_name, requester.username, 'Unknown') AS requester_name,
+               COALESCE(NULLIF(r.approver_name_snapshot, ''), approver.display_name, approver.username, '') AS approver_name
+        FROM publishing_due_date_requests r
+        LEFT JOIN users requester ON requester.id = r.requester_user_id
+        LEFT JOIN users approver ON approver.id = r.approver_user_id
+        WHERE r.id = ?
+        """,
+        (request_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def create_publishing_due_date_request(
+    *,
+    brand_name: str,
+    field_name: str,
+    previous_date: str,
+    new_date: str,
+    requester_user_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    request_id = _uid()
+    now = _now()
+    with connect() as conn:
+        requester = conn.execute(
+            "SELECT COALESCE(NULLIF(display_name, ''), username) AS name FROM users WHERE id = ?",
+            (requester_user_id,),
+        ).fetchone()
+        try:
+            conn.execute(
+                """
+                INSERT INTO publishing_due_date_requests
+                    (id, brand_key, brand_name, field_name, previous_date, new_date,
+                     requester_user_id, requester_name_snapshot, reason, requested_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    request_id, _plan_brand_key(brand_name), brand_name.strip(), field_name,
+                    previous_date, new_date, requester_user_id,
+                    requester["name"] if requester else "", reason.strip(), now,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("A pending request already exists for this brand and due date.") from exc
+        return _due_date_request_dict(conn, request_id) or {}
+
+
+def list_publishing_due_date_requests(
+    *,
+    status: Optional[str] = None,
+    requester_user_id: Optional[str] = None,
+    requested_from: Optional[str] = None,
+    requested_to: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    for field, value, operator in (
+        ("status", status, "="),
+        ("requester_user_id", requester_user_id, "="),
+        ("requested_at", requested_from, ">="),
+        ("requested_at", requested_to, "<="),
+    ):
+        if value:
+            clauses.append(f"r.{field} {operator} ?")
+            params.append(value)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT r.*,
+                   COALESCE(NULLIF(r.requester_name_snapshot, ''), requester.display_name, requester.username, 'Unknown') AS requester_name,
+                   COALESCE(NULLIF(r.approver_name_snapshot, ''), approver.display_name, approver.username, '') AS approver_name
+            FROM publishing_due_date_requests r
+            LEFT JOIN users requester ON requester.id = r.requester_user_id
+            LEFT JOIN users approver ON approver.id = r.approver_user_id
+            {where}
+            ORDER BY r.requested_at DESC, r.id DESC
+            LIMIT 500
+            """,
+            params,
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def decide_publishing_due_date_request(
+    request_id: str,
+    *,
+    approver_user_id: str,
+    action: str,
+    decision_reason: str,
+) -> Optional[dict[str, Any]]:
+    if action not in ("approve", "reject"):
+        raise ValueError("Choose approve or reject.")
+    now = _now()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        request = conn.execute(
+            "SELECT * FROM publishing_due_date_requests WHERE id = ?",
+            (request_id,),
+        ).fetchone()
+        if not request:
+            return None
+        if request["status"] != "pending":
+            raise ValueError("This due-date request has already been decided.")
+        approver = conn.execute(
+            "SELECT COALESCE(NULLIF(display_name, ''), username) AS name FROM users WHERE id = ?",
+            (approver_user_id,),
+        ).fetchone()
+        if action == "approve":
+            base = conn.execute(
+                "SELECT row_json FROM master_plan_rows WHERE brand_key = ?",
+                (request["brand_key"],),
+            ).fetchone()
+            manual = conn.execute(
+                "SELECT row_json FROM master_plan_manual_rows WHERE brand_key = ?",
+                (request["brand_key"],),
+            ).fetchone()
+            row = json.loads(base["row_json"]) if base else {}
+            if manual:
+                row.update(json.loads(manual["row_json"]))
+            if str(row.get(request["field_name"]) or "") != request["previous_date"]:
+                raise ValueError("The due date changed after this request was submitted.")
+            row[request["field_name"]] = request["new_date"]
+            alias = request["field_name"].removesuffix("_iso")
+            if alias != request["field_name"]:
+                row[alias] = request["new_date"]
+            row.update(brand_name=request["brand_name"], manual_entry=True)
+            conn.execute(
+                """
+                INSERT INTO master_plan_manual_rows (brand_key, brand_name, row_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(brand_key) DO UPDATE SET
+                    brand_name = excluded.brand_name,
+                    row_json = excluded.row_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    request["brand_key"], request["brand_name"],
+                    json.dumps(row, ensure_ascii=False), now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO publishing_due_date_history
+                    (id, brand_key, brand_name, field_name, previous_date, new_date,
+                     actor_user_id, reason, changed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _uid(), request["brand_key"], request["brand_name"],
+                    request["field_name"], request["previous_date"], request["new_date"],
+                    approver_user_id, request["reason"], now,
+                ),
+            )
+        cursor = conn.execute(
+            """
+            UPDATE publishing_due_date_requests
+            SET status = ?, approver_user_id = ?, approver_name_snapshot = ?,
+                decision_reason = ?, decided_at = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (
+                "approved" if action == "approve" else "rejected",
+                approver_user_id, approver["name"] if approver else "",
+                decision_reason.strip(), now, request_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("This due-date request has already been decided.")
+        return _due_date_request_dict(conn, request_id)
+
+
 def delete_master_plan_row(brand_name: str) -> None:
     brand_name = brand_name.strip()
     brand_key = " ".join(brand_name.casefold().split())
@@ -3804,6 +4647,11 @@ def update_task(
         "source",
         "source_ref",
         "business_id",
+        "creatives_required",
+        "creatives_created",
+        "creatives_created_by",
+        "creatives_completed_at",
+        "is_verbal_assignment",
     }
     updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
     for key in ("deadline", "next_follow_up", "department_id"):
@@ -3901,6 +4749,23 @@ def delete_task(task_id: str) -> bool:
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         return True
+
+
+def delete_all_tasks() -> int:
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        count = int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+        if not count:
+            return 0
+        task_ids = "(SELECT id FROM tasks)"
+        conn.execute(
+            f"DELETE FROM notifications WHERE source_id IN {task_ids} "
+            f"OR task_id IN {task_ids}"
+        )
+        conn.execute(f"DELETE FROM approvals WHERE task_id IN {task_ids}")
+        conn.execute(f"DELETE FROM task_comments WHERE task_id IN {task_ids}")
+        conn.execute("DELETE FROM tasks")
+        return count
 
 
 def resolve_task_triage(
@@ -5176,6 +6041,162 @@ def set_notification_sound_enabled(user_id: str, enabled: bool) -> None:
         )
 
 
+def save_web_push_subscription(
+    user_id: str,
+    endpoint: str,
+    p256dh: str,
+    auth: str,
+) -> None:
+    now = _now()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT id, user_id FROM web_push_subscriptions WHERE endpoint = ?",
+            (endpoint,),
+        ).fetchone()
+        if existing:
+            subscription_id = str(existing["id"])
+            if existing["user_id"] != user_id:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()[0]
+                if count >= 10:
+                    raise ValueError("This account already has 10 registered devices.")
+                conn.execute(
+                    "DELETE FROM web_push_outbox WHERE subscription_id = ?",
+                    (subscription_id,),
+                )
+            conn.execute(
+                """
+                UPDATE web_push_subscriptions
+                SET user_id = ?, p256dh = ?, auth = ?, created_at = ?
+                WHERE id = ?
+                """,
+                (user_id, p256dh, auth, now, subscription_id),
+            )
+            return
+
+        count = conn.execute(
+            "SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()[0]
+        if count >= 10:
+            raise ValueError("This account already has 10 registered devices.")
+        conn.execute(
+            """
+            INSERT INTO web_push_subscriptions
+                (id, user_id, endpoint, p256dh, auth, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (_uid(), user_id, endpoint, p256dh, auth, now),
+        )
+
+
+def has_web_push_subscription(user_id: str, endpoint: str) -> bool:
+    with connect() as conn:
+        return conn.execute(
+            """
+            SELECT 1 FROM web_push_subscriptions
+            WHERE user_id = ? AND endpoint = ?
+            """,
+            (user_id, endpoint),
+        ).fetchone() is not None
+
+
+def delete_web_push_subscription(user_id: str, endpoint: str) -> bool:
+    with connect() as conn:
+        cursor = conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE user_id = ? AND endpoint = ?",
+            (user_id, endpoint),
+        )
+        return cursor.rowcount == 1
+
+
+def delete_web_push_subscription_by_id(subscription_id: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE id = ?",
+            (subscription_id,),
+        )
+
+
+def claim_web_push_outbox(limit: int = 5) -> list[dict[str, Any]]:
+    now = datetime.now(timezone.utc)
+    now_text = now.isoformat(timespec="seconds").replace("+00:00", "Z")
+    lease_text = (now + timedelta(seconds=60)).isoformat(
+        timespec="seconds"
+    ).replace("+00:00", "Z")
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            """
+            SELECT q.id AS outbox_id, s.id AS subscription_id,
+                   s.endpoint, s.p256dh, s.auth,
+                   n.id AS notification_id, n.title, n.body, n.target_url
+            FROM web_push_outbox q
+            JOIN web_push_subscriptions s ON s.id = q.subscription_id
+            JOIN notifications n ON n.id = q.notification_id
+            JOIN users u ON u.id = s.user_id
+            WHERE q.sent_at IS NULL
+              AND q.attempts < 8
+              AND q.next_attempt_at <= ?
+              AND (q.lease_until IS NULL OR q.lease_until <= ?)
+              AND n.read_at IS NULL
+              AND n.dismissed_at IS NULL
+              AND u.status = 'active'
+            ORDER BY q.created_at
+            LIMIT ?
+            """,
+            (now_text, now_text, max(1, min(int(limit), 20))),
+        ).fetchall()
+        if rows:
+            conn.executemany(
+                "UPDATE web_push_outbox SET lease_until = ? WHERE id = ?",
+                [(lease_text, row["outbox_id"]) for row in rows],
+            )
+        return [dict(row) for row in rows]
+
+
+def mark_web_push_sent(outbox_id: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE web_push_outbox
+            SET sent_at = ?, lease_until = NULL, last_error = ''
+            WHERE id = ?
+            """,
+            (_now(), outbox_id),
+        )
+
+
+def retry_web_push(outbox_id: str, error_code: str) -> bool:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT attempts FROM web_push_outbox WHERE id = ?",
+            (outbox_id,),
+        ).fetchone()
+        if not row:
+            return False
+        attempts = int(row["attempts"]) + 1
+        if attempts >= 8:
+            conn.execute("DELETE FROM web_push_outbox WHERE id = ?", (outbox_id,))
+            return False
+        delay_seconds = min(60 * (2 ** attempts), 3600)
+        next_attempt = (
+            datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+        conn.execute(
+            """
+            UPDATE web_push_outbox
+            SET attempts = ?, next_attempt_at = ?, lease_until = NULL, last_error = ?
+            WHERE id = ?
+            """,
+            (attempts, next_attempt, error_code[:80], outbox_id),
+        )
+        return True
+
+
 # ── Knowledge ───────────────────────────────────────────────
 
 
@@ -5526,9 +6547,7 @@ def reports_overview(
     """Report shared task data while keeping time entries scoped by role and filters."""
     is_sa = viewer is None or viewer.get("role") == "super_admin"
     is_admin = bool(viewer) and viewer.get("role") == "admin"
-    if is_admin:
-        user_id = None
-    elif not is_sa:
+    if not is_sa and not is_admin:
         user_id = viewer["id"]
     tasks = list_tasks(
         business_ids=business_ids,
@@ -5605,6 +6624,7 @@ def reports_overview(
                 "assigned_tasks": 0,
                 "open_tasks": 0,
                 "completed_tasks": 0,
+                "overdue_tasks": 0,
                 "tasks_with_time": 0,
                 "tasks_without_time": 0,
             },
@@ -5642,6 +6662,12 @@ def reports_overview(
             )
             emp["assigned_tasks"] += 1
             emp["completed_tasks" if t["status"] in CLOSED_STATUSES else "open_tasks"] += 1
+            if (
+                t["status"] not in CLOSED_STATUSES
+                and t.get("deadline")
+                and t["deadline"][:10] < today
+            ):
+                emp["overdue_tasks"] += 1
             if seconds_by_user_task.get(a["id"], {}).get(t["id"], 0) > 0:
                 emp["tasks_with_time"] += 1
             else:
@@ -5674,6 +6700,123 @@ def reports_overview(
             employee_tasks.get(emp["user_id"], {}).values(),
             key=lambda task: (task["status"] in CLOSED_STATUSES, task["deadline"] or "9999", task["title"].casefold()),
         )
+        emp["creatives_required"] = 0
+        emp["creatives_created"] = 0
+    start_dt = _parse_utc(start)
+    end_dt = _parse_utc(end)
+    produced_tasks = [
+        task for task in tasks
+        if task.get("creatives_completed_at")
+        and start_dt <= _parse_utc(task["creatives_completed_at"]) < end_dt
+    ]
+    producer_ids = {
+        str(task["creatives_created_by"])
+        for task in produced_tasks if task.get("creatives_created_by")
+    }
+    with connect() as conn:
+        producers = {
+            row["id"]: row["name"]
+            for row in conn.execute(
+                f"""
+                SELECT id, COALESCE(NULLIF(display_name, ''), username) AS name
+                FROM users WHERE id IN ({','.join('?' * len(producer_ids))})
+                """,
+                list(producer_ids),
+            ).fetchall()
+        } if producer_ids else {}
+
+    creative_by_brand: dict[str, dict[str, Any]] = {}
+    creative_by_date: dict[str, dict[str, int]] = {}
+    required_total = produced_total = 0
+    for task in tasks:
+        required = max(0, int(task.get("creatives_required") or 0))
+        brand_key = str(task.get("business_id") or "")
+        brand = creative_by_brand.setdefault(
+            brand_key,
+            {"business_id": brand_key, "business_name": task.get("business_name") or "General",
+             "required": 0, "produced": 0, "remaining": 0, "completion_percentage": 0},
+        )
+        brand["required"] += required
+        required_total += required
+        department = dept_bucket(task.get("department_id"), task.get("department_name") or "")
+        department["creatives_required"] = department.get("creatives_required", 0) + required
+        required_date = (task.get("deadline") or task.get("created_at") or "")[:10]
+        if required_date:
+            day_bucket = creative_by_date.setdefault(required_date, {"required": 0, "produced": 0})
+            day_bucket["required"] += required
+        assignee_ids = task.get("assignee_ids") or []
+        if required and assignee_ids:
+            assignee_id = str(assignee_ids[0])
+            if assignee_id not in by_emp:
+                assignee = next((item for item in task.get("assignees", []) if item["id"] == assignee_id), {})
+                employee_bucket(
+                    assignee_id,
+                    assignee.get("display_name") or assignee.get("username") or "Employee",
+                )
+                by_emp[assignee_id]["creatives_required"] = 0
+                by_emp[assignee_id]["creatives_created"] = 0
+            by_emp[assignee_id]["creatives_required"] += required
+    for task in produced_tasks:
+        produced = max(0, int(task.get("creatives_created") or 0))
+        produced_total += produced
+        brand = creative_by_brand.setdefault(
+            str(task.get("business_id") or ""),
+            {"business_id": task.get("business_id"), "business_name": task.get("business_name") or "General",
+             "required": 0, "produced": 0, "remaining": 0, "completion_percentage": 0},
+        )
+        brand["produced"] += produced
+        dept = dept_bucket(task.get("department_id"), task.get("department_name") or "")
+        dept["creatives_created"] = dept.get("creatives_created", 0) + produced
+        producer_id = str(task.get("creatives_created_by") or "")
+        if producer_id:
+            if producer_id not in by_emp:
+                employee_bucket(producer_id, producers.get(producer_id, "Employee"))
+                by_emp[producer_id]["creatives_required"] = 0
+                by_emp[producer_id]["creatives_created"] = 0
+            by_emp[producer_id]["creatives_created"] += produced
+        completed_date = str(task.get("creatives_completed_at") or "")[:10]
+        if completed_date:
+            day_bucket = creative_by_date.setdefault(
+                completed_date, {"required": 0, "produced": 0}
+            )
+            day_bucket["produced"] += produced
+    for item in creative_by_brand.values():
+        item["remaining"] = max(0, item["required"] - item["produced"])
+        item["completion_percentage"] = (
+            round(100 * item["produced"] / item["required"]) if item["required"] else 0
+        )
+    for item in by_emp.values():
+        item["creatives_remaining"] = max(
+            0, item["creatives_required"] - item["creatives_created"]
+        )
+        item["creative_completion_percentage"] = (
+            round(100 * item["creatives_created"] / item["creatives_required"])
+            if item["creatives_required"] else 0
+        )
+    for item in by_dept.values():
+        item["creatives_required"] = item.get("creatives_required", 0)
+        item["creatives_created"] = item.get("creatives_created", 0)
+        item["creatives_remaining"] = max(
+            0, item["creatives_required"] - item["creatives_created"]
+        )
+        item["creative_completion_percentage"] = (
+            round(100 * item["creatives_created"] / item["creatives_required"])
+            if item["creatives_required"] else 0
+        )
+    for item in creative_by_date.values():
+        item["remaining"] = max(0, item["required"] - item["produced"])
+        item["completion_percentage"] = (
+            round(100 * item["produced"] / item["required"]) if item["required"] else 0
+        )
+    verbal_count = sum(bool(task.get("is_verbal_assignment")) for task in tasks)
+    due_date_requests = list_publishing_due_date_requests(
+        requester_user_id=(
+            None if is_sa
+            else str(user_id or viewer["id"])
+        ),
+        requested_from=start,
+        requested_to=end,
+    )
     departments = list(by_dept.values())
     for b in departments:
         b["completion_rate"] = round(100 * b["completed"] / b["total"]) if b["total"] else 0
@@ -5688,9 +6831,25 @@ def reports_overview(
             "unassigned": len(unassigned),
             "completion_rate": round(100 * len([t for t in tasks if t["status"] in CLOSED_STATUSES]) / len(tasks)) if tasks else 0,
             "seconds": sum(e["seconds"] for e in entries),
+            "normal_tasks": len(tasks) - verbal_count,
+            "verbal_tasks": verbal_count,
+            "creatives_required": required_total,
+            "creatives_created": produced_total,
+            "creatives_remaining": max(0, required_total - produced_total),
+            "creative_completion_percentage": (
+                round(100 * produced_total / required_total) if required_total else 0
+            ),
         },
         "by_department": sorted(departments, key=lambda b: -b["total"]),
         "by_employee": sorted(by_emp.values(), key=lambda e: -e["seconds"]),
+        "creative_by_brand": sorted(
+            creative_by_brand.values(), key=lambda item: item["business_name"].casefold()
+        ),
+        "creative_by_date": [
+            {"date": key, **value} for key, value in sorted(creative_by_date.items())
+        ],
+        "due_date_requests": due_date_requests,
+        "task_types": {"normal": len(tasks) - verbal_count, "verbal": verbal_count},
         "overdue": overdue[:50],
         "unassigned": unassigned[:50],
     }

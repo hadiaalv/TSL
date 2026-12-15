@@ -26,6 +26,9 @@ let notificationEventSource = null;
 let actionToastTimer = null;
 let upcomingEventsCache = [];
 let brandWorkloadCache = [];
+let pwaRegistration = null;
+let deferredInstallPrompt = null;
+let pushConfig = null;
 
 const SIDEBAR_STATE_KEY = "tsl.sidebar.collapsed";
 const SIDEBAR_SECTION_KEY = "tsl.sidebar.sections";
@@ -57,6 +60,176 @@ async function api(path, opts = {}) {
   }
   return data;
 }
+
+function setPushStatus(message, isError = false) {
+  const status = $("#push-status");
+  if (!status) return;
+  status.textContent = message;
+  status.dataset.state = isError ? "error" : "info";
+}
+
+function urlBase64ToUint8Array(value) {
+  const padded = value + "=".repeat((4 - value.length % 4) % 4);
+  const decoded = atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(decoded, (character) => character.charCodeAt(0));
+}
+
+async function setUpPushNotifications() {
+  const button = $("#push-toggle");
+  if (!button || !pwaRegistration || !pushConfig?.enabled) return;
+  button.disabled = true;
+  try {
+    let subscription = await pwaRegistration.pushManager.getSubscription();
+    if (subscription) {
+      await api("/api/push/subscriptions", {
+        method: "POST",
+        body: JSON.stringify(subscription.toJSON()),
+      });
+      button.textContent = "Disable system notifications";
+      setPushStatus("System notifications are enabled for this device.");
+    } else {
+      if (Notification.permission !== "granted") {
+        const permission = await Notification.requestPermission();
+        if (permission !== "granted") {
+          setPushStatus("Browser permission was not granted; unread items remain in the notification center.", true);
+          return;
+        }
+      }
+      subscription = await pwaRegistration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(pushConfig.public_key),
+      });
+      try {
+        await api("/api/push/subscriptions", {
+          method: "POST",
+          body: JSON.stringify(subscription.toJSON()),
+        });
+      } catch (error) {
+        await subscription.unsubscribe();
+        throw error;
+      }
+      button.textContent = "Disable system notifications";
+      setPushStatus("System notifications are enabled for this device.");
+    }
+  } catch (error) {
+    setPushStatus(`Could not enable system notifications: ${error.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function togglePushNotifications() {
+  const button = $("#push-toggle");
+  if (!button || !pwaRegistration) return;
+  button.disabled = true;
+  try {
+    const subscription = await pwaRegistration.pushManager.getSubscription();
+    if (!subscription) {
+      await setUpPushNotifications();
+      return;
+    }
+    await api("/api/push/subscriptions", {
+      method: "DELETE",
+      body: JSON.stringify({ endpoint: subscription.endpoint }),
+    });
+    await subscription.unsubscribe();
+    button.textContent = "Enable system notifications";
+    setPushStatus("System notifications are off. Unread items remain in the notification center.");
+  } catch (error) {
+    setPushStatus(`Could not update notification settings: ${error.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function removePushSubscriptionForLogout() {
+  if (!pwaRegistration) return;
+  const subscription = await pwaRegistration.pushManager.getSubscription();
+  if (!subscription) return;
+  await api("/api/push/subscriptions", {
+    method: "DELETE",
+    body: JSON.stringify({ endpoint: subscription.endpoint }),
+  });
+  await subscription.unsubscribe();
+}
+
+async function initializePwa() {
+  const installButton = $("#pwa-install");
+  const pushButton = $("#push-toggle");
+  if (!("serviceWorker" in navigator) || !window.isSecureContext) {
+    if (pushButton) {
+      pushButton.disabled = true;
+      pushButton.textContent = "System notifications unavailable";
+    }
+    setPushStatus("Install and system notifications require a supported browser and secure HTTPS.");
+    return;
+  }
+
+  try {
+    pwaRegistration = await navigator.serviceWorker.register("/service-worker.js", { scope: "/" });
+  } catch (error) {
+    if (pushButton) {
+      pushButton.disabled = true;
+      pushButton.textContent = "System notifications unavailable";
+    }
+    setPushStatus(`Could not register the app for offline use: ${error.message}`, true);
+    return;
+  }
+
+  if (!("Notification" in window) || !("PushManager" in window)) {
+    if (pushButton) {
+      pushButton.disabled = true;
+      pushButton.textContent = "System notifications unsupported";
+    }
+    setPushStatus("This browser does not support background system notifications.");
+  } else {
+    try {
+      pushConfig = await api("/api/push/config");
+      if (!pushConfig.enabled) {
+        pushButton.disabled = true;
+        pushButton.textContent = "System notifications not configured";
+        setPushStatus("Ask your administrator to configure Web Push on the server.");
+      } else {
+        const subscription = await pwaRegistration.pushManager.getSubscription();
+        if (subscription) {
+          await api("/api/push/subscriptions", {
+            method: "POST",
+            body: JSON.stringify(subscription.toJSON()),
+          });
+          pushButton.disabled = false;
+          pushButton.textContent = "Disable system notifications";
+          setPushStatus("System notifications are enabled for this device.");
+        } else {
+          pushButton.disabled = false;
+          pushButton.textContent = "Enable system notifications";
+          setPushStatus("Enable alerts on this device. Unread items are always kept in the notification center.");
+        }
+      }
+    } catch (error) {
+      pushButton.disabled = true;
+      pushButton.textContent = "System notifications unavailable";
+      setPushStatus(`Could not check notification support: ${error.message}`, true);
+    }
+  }
+
+  if (/iphone|ipad|ipod/i.test(navigator.userAgent) && installButton) {
+    installButton.classList.remove("hidden");
+    installButton.textContent = "Install instructions";
+  }
+}
+
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  $("#pwa-install")?.classList.remove("hidden");
+  $("#pwa-install").textContent = "Install app";
+});
+
+window.addEventListener("appinstalled", () => {
+  deferredInstallPrompt = null;
+  $("#pwa-install")?.classList.add("hidden");
+  setPushStatus("The app was installed on this device.");
+});
 
 function esc(value) {
   return String(value ?? "")
@@ -213,6 +386,7 @@ const PAGES = {
   home: "Dashboard", brands: "Brands", work: "Open Work", timelog: "Time Logs", attendance: "Office Timer", calendar: "Calendar",
   ai: "AI Assistant", chat: "Team Chat", approvals: "Approvals", integrations: "Settings",
   profile: "Profile Settings", workspace: "Tasks", notifications: "Notifications", announcements: "Announcements", reports: "Reports", deptmgmt: "Department Management",
+  "brand-manual": "Brand Manual", requests: "Task Requests",
   "publishing-plan": "Publishing Plan",
 };
 
@@ -264,7 +438,7 @@ function routeAllowedForRole(route) {
   if (route.view === "brand") {
     return businessesCache.some((business) => business.id === route.businessId);
   }
-  return ["home", "brands", "work", "timelog", "attendance", "calendar", "notifications", "announcements", "profile", "publishing-plan"].includes(route.view);
+  return ["home", "brands", "work", "timelog", "attendance", "calendar", "notifications", "announcements", "profile", "publishing-plan", "brand-manual", "requests"].includes(route.view);
 }
 
 function setRoute(route, { replace = false } = {}) {
@@ -1378,13 +1552,16 @@ async function openTaskModal(defaultBusinessId = "") {
   populateBrandSelects();
   if (defaultBusinessId) $("#quick-task-brand").value = defaultBusinessId;
   const departmentLabel = $("#quick-task-department-label");
+  const departmentSelect = $("#quick-task-department");
+  const creativesLabel = $("#quick-task-creatives-label");
+  const creativesInput = $("#quick-task-creatives-required");
   if (departmentLabel) departmentLabel.classList.toggle("hidden", !currentCanManageTasks);
+  let available = [];
   if (currentCanManageTasks) {
     const departments = await api("/api/departments");
-    const available = currentCanManage
+    available = currentCanManage
       ? departments
       : departments.filter((department) => currentDepartmentIds.includes(department.id));
-    const departmentSelect = $("#quick-task-department");
     if (departmentSelect) {
       departmentSelect.innerHTML = [
         ...(currentCanManage ? [`<option value="">No department</option>`] : [`<option value="">Choose a department</option>`]),
@@ -1393,8 +1570,17 @@ async function openTaskModal(defaultBusinessId = "") {
       departmentSelect.required = !currentCanManage;
     }
   }
+  const updateCreativeTargetVisibility = () => {
+    const selected = available.find((department) => department.id === departmentSelect?.value);
+    const isGraphics = String(selected?.name || "").toLocaleLowerCase().includes("graphic");
+    creativesLabel?.classList.toggle("hidden", !currentCanManageTasks || !isGraphics);
+    if (!isGraphics && creativesInput) creativesInput.value = "0";
+  };
+  if (departmentSelect) departmentSelect.onchange = updateCreativeTargetVisibility;
+  updateCreativeTargetVisibility();
   $("#quick-task-name").value = "";
   $("#quick-task-due").value = "";
+  if (creativesInput) creativesInput.value = "0";
   $("#quick-task-error").textContent = "";
   $("#quick-task-modal").classList.remove("hidden");
 }
@@ -1840,7 +2026,6 @@ async function refreshAll() {
     refreshNotifications(),
     refreshAnnouncementsBadge(),
   ];
-  if (currentCanManage) jobs.push(refreshGoogle());
   if (currentCanManageTasks) jobs.push(refreshApprovals());
   await Promise.all(jobs);
 }
@@ -1870,6 +2055,7 @@ async function sendMessage(text) {
 async function refreshSession() {
   try {
     const me = await api("/api/auth/me");
+    window.TSLCurrentUser = me.user || null;
     currentUserId = me.user?.id || "";
     currentCanManage = Boolean(me.user?.can_manage_users);
     currentCanManageTasks = Boolean(me.user?.can_manage_tasks);
@@ -1948,6 +2134,21 @@ async function refreshSession() {
 }
 
 function attachGlobalHandlers() {
+  $("#push-toggle")?.addEventListener("click", togglePushNotifications);
+  $("#pwa-install")?.addEventListener("click", async () => {
+    if (/iphone|ipad|ipod/i.test(navigator.userAgent) && !deferredInstallPrompt) {
+      setPushStatus("In Safari, tap Share, then choose Add to Home Screen.");
+      return;
+    }
+    if (!deferredInstallPrompt) {
+      setPushStatus("Use your browser’s Install app option to add this workspace.");
+      return;
+    }
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    $("#pwa-install")?.classList.add("hidden");
+  });
   const profileToggle = $("#profile-toggle");
   const profileMenu = $("#profile-menu");
   const setProfileMenu = (open) => {
@@ -2285,6 +2486,7 @@ function attachGlobalHandlers() {
           approver_name: $("#quick-task-approver").value.trim(),
           requires_approval: $("#quick-task-requires-approval").checked,
           approver_user_id: $("#quick-task-approver-user").value || null,
+          creatives_required: Number($("#quick-task-creatives-required")?.value || 0),
         }),
       });
       $("#quick-task-modal").classList.add("hidden");
@@ -2293,6 +2495,7 @@ function attachGlobalHandlers() {
       $("#quick-task-requires-approval").checked = false;
       $("#quick-task-approver-user").value = "";
       $("#quick-task-approver-user").disabled = true;
+      $("#quick-task-creatives-required").value = "0";
     } catch (error) {
       $("#quick-task-error").textContent = error.message;
     } finally {
@@ -2500,6 +2703,11 @@ function attachGlobalHandlers() {
 
   $("#btn-logout")?.addEventListener("click", async () => {
     stopNotificationPolling();
+    try {
+      await removePushSubscriptionForLogout();
+    } catch (error) {
+      console.warn("Could not remove push subscription during logout:", error.message);
+    }
     try {
       localStorage.setItem("tsl.session.logged-out", String(Date.now()));
     } catch { /* the server logout still invalidates the session */ }
@@ -3189,10 +3397,26 @@ async function applyRoute() {
   applyRouteView(route);
   if (route.view === "timelog") refreshTimeLog();
   if (route.view === "attendance") window.TSLAttendance?.onRoute();
-  if (route.view === "home") window.TSLDashboard?.onRoute();
+  if (route.view === "home") {
+    if (window.TSLDashboard?.onRoute) {
+      window.TSLDashboard.onRoute();
+    } else {
+      const dashboard = $("#dashboard-root");
+      if (dashboard) {
+        dashboard.innerHTML = `<div class="dash-error" role="alert"><span>Dashboard assets did not load. Refresh the page to retry.</span><button type="button" class="ghost">Refresh</button></div>`;
+        dashboard.querySelector("button")?.addEventListener("click", () => location.reload());
+      }
+    }
+  }
   if (route.view === "chat") initSlackView();
   else stopSlackPolling();
-  if (route.view === "integrations" && currentCanManage) await loadGoogleSheetSettings();
+  if (route.view === "integrations" && currentCanManage) {
+    await loadGoogleSheetSettings();
+    refreshGoogle().catch((error) => {
+      const status = $("#google-status");
+      if (status) status.textContent = `Google status unavailable: ${error.message}`;
+    });
+  }
   window.TSLWorkspace?.onRoute(route);
   if (route.view === "brand" && route.businessId) {
     await openBoard(route.businessId);
@@ -3233,13 +3457,18 @@ async function initialize() {
   await refreshSession();
   startNotificationPolling();
   window.TSLAttendance?.start();
+  initializePwa().catch((error) => {
+    setPushStatus(`App setup failed: ${error.message}`, true);
+  });
+  const initialRoute = currentRoute();
+  if (initialRoute.view === "home") await applyRoute();
   try {
     await refreshAll();
   } catch (error) {
     console.error("Initial workspace data refresh failed:", error);
     setStatus(`Some workspace data could not be loaded: ${error.message}`);
   }
-  await applyRoute();
+  if (initialRoute.view !== "home") await applyRoute();
 
   if (new URLSearchParams(location.search).get("google") === "connected") {
     setStatus("Google connected.");

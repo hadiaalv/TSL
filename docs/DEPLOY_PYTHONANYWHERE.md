@@ -45,8 +45,12 @@ untouched. This preserves brands, boards, uploaded logos/photos, users,
 notifications, and saved Slack/Google credentials. Do not run first-time setup
 or upload a local database over the live one.
 
-After uploading, install the requirements in the configured virtualenv as
-described below, then click **Reload** in the PythonAnywhere **Web** tab.
+The `TSL-pythonanywhere-deploy.zip` update archive excludes `data/`, `.env`,
+virtual environments, and local caches. It does not change existing package
+versions or the configured Python runtime. It adds the pinned `pywebpush`
+dependency for optional background notifications; see the update steps below.
+The migration command backs up the production database before applying
+additive schema changes and never clears tasks.
 
 ## 3. Create the production `.env`
 
@@ -75,6 +79,11 @@ Google afterward if necessary.
 
 ## 4. Install dependencies
 
+These commands are for a new deployment or an environment that is missing
+declared packages. For an existing installation receiving a source update,
+retain its configured Python version and virtualenv; do not reinstall the full
+requirements or upgrade existing packages.
+
 Open a **Bash** console and run:
 
 ```bash
@@ -97,11 +106,17 @@ cd /home/<username>/TSL
 /home/<username>/.virtualenvs/tsl/bin/pip install -r requirements.txt
 ```
 
-In particular, `ModuleNotFoundError: No module named 'pydantic_settings'` means
-the configured virtualenv is missing a declared dependency. Install the
-requirements into the virtualenv selected in the **Web** tab, then reload the
-web app. Installing a package into a different Python environment will not fix
-the web app.
+An existing installation needs only the newly added Web Push package and any
+missing dependencies. Check the virtualenv selected in the **Web** tab, then
+install the pinned package into that same environment:
+
+```bash
+/home/<username>/.virtualenvs/tsl/bin/python -m pip install --upgrade-strategy only-if-needed "pywebpush==2.0.3"
+```
+
+Do not run `pip install -r requirements.txt` for an existing installation.
+Installing a package into a different Python environment will not fix the web
+app.
 
 ## 5. Configure the WSGI file
 
@@ -150,6 +165,10 @@ Save the WSGI file, then click **Reload** in the Web tab.
    After access is available, check the Slack status in **Team Chat** and
    reconnect if the saved token cannot be decrypted; restoring the original
    `AUTH_SECRET` also restores access to tokens encrypted with that secret.
+7. International Days uses the official United Nations observance listing at
+   `www.un.org`. PythonAnywhere may block outbound requests to that host; if
+   refresh fails, the dashboard reports the error and keeps the previously
+   stored events. No event list is bundled or substituted.
 
 ## 7. Sessions, notifications, and workspace cleanup
 
@@ -162,9 +181,37 @@ devices.
 Notifications refresh every 10 seconds across workspace pages while the user is
 signed in and has the workspace open. Task reminders appear as brief,
 non-blocking in-app toasts and remain in the persistent notification center
-until read, archived, or resolved. Reminder toasts are deduplicated across tabs;
-notifications do not arrive after sign-out or when the browser/workspace is
-closed.
+until read, archived, or resolved. Reminder toasts are deduplicated across tabs.
+In-app polling stops after sign-out or when the workspace is closed; configured
+PWA push can still deliver background system alerts on supported devices, but
+delivery is best-effort as described below.
+
+The workspace is installable as a PWA. To enable background system alerts,
+generate one stable VAPID key pair in the existing `data/` directory:
+
+```bash
+openssl ecparam -name prime256v1 -genkey -noout -out /home/<username>/TSL/data/webpush-vapid-private.pem
+chmod 600 /home/<username>/TSL/data/webpush-vapid-private.pem
+openssl ec -in /home/<username>/TSL/data/webpush-vapid-private.pem -pubout -outform DER | tail -c 65 | openssl base64 -A | tr '+/' '-_' | tr -d '='
+```
+
+Copy the final command's output into `WEB_PUSH_VAPID_PUBLIC_KEY` in `.env`, and
+set:
+
+```env
+WEB_PUSH_VAPID_PRIVATE_KEY=/home/<username>/TSL/data/webpush-vapid-private.pem
+WEB_PUSH_VAPID_SUBJECT=mailto:your-admin-email@example.com
+```
+
+Keep the private key out of the ZIP and do not change it after users subscribe.
+Reload the app, install it from a supported HTTPS browser, sign in, open the
+notification bell, and choose **Enable system notifications** on each device.
+Push is best-effort: browser/OS permission, battery settings, and PythonAnywhere
+outbound allowlisting can delay or block it. The persistent notification center
+and unread count remain the source of truth; push delivery is not a guarantee.
+If a push endpoint is blocked, ask PythonAnywhere about allowlisting that
+provider or use a host with the required outbound access. On iPhone/iPad, add
+the site to the Home Screen from Safari before enabling push.
 
 Super admins can permanently delete users from **Admin → Users**. Deleting a
 user removes their account, assignments, comments, attendance records, and
@@ -182,3 +229,51 @@ database backup before cleanup.
 The app and data remain on PythonAnywhere when your computer is off. Back up
 `data/cos.db` and uploaded files periodically; free hosting is not a substitute
 for an independent backup or an uptime guarantee.
+
+## 8. Deploy the feature update archive
+
+Upload `TSL-pythonanywhere-deploy.zip` in the PythonAnywhere **Files** tab to:
+
+```text
+/home/thesociallinks/TSL-pythonanywhere-deploy.zip
+```
+
+Then run these commands in a Bash console. The archive is verified before
+extraction; it overwrites source files only, not `.env` or `data/`. The
+migration script creates a timestamped database backup under `data/backups/`
+before running the idempotent migrations.
+
+```bash
+cd /home/thesociallinks
+unzip -t TSL-pythonanywhere-deploy.zip
+unzip -o TSL-pythonanywhere-deploy.zip -d /home/thesociallinks/TSL
+cd /home/thesociallinks/TSL
+/home/thesociallinks/.virtualenvs/tsl/bin/python scripts/migrate.py
+```
+
+If the Web tab uses a different virtualenv path, replace only the Python
+executable path with the one already configured there; do not create a new
+virtualenv or change Python versions for this update. Confirm that the migration
+prints both the backup location and `Migration complete`. Then click **Reload**
+for the web app. Keep the archive and generated backup until the updated app has
+been checked.
+
+### Optional: permanently clear all tasks
+
+The feature migration preserves all tasks. If you have explicitly decided to
+remove every task, run the separate purge command only after reviewing its task
+count. It first creates and integrity-checks a SQLite backup. The first command
+is a dry run and changes nothing; the second permanently removes tasks,
+assignments, comments, time entries, task reminders, approvals, and
+task-associated notifications. Verbal-task request audit records are retained
+with their task links cleared.
+
+```bash
+cd /home/thesociallinks/TSL
+/home/thesociallinks/.virtualenvs/tsl/bin/python scripts/clear_all_tasks.py
+/home/thesociallinks/.virtualenvs/tsl/bin/python scripts/clear_all_tasks.py --confirm-delete-all-tasks
+```
+
+Keep the generated `data/backups/cos-before-task-purge-*.db` backup until you
+have verified the result. This command is separate from normal deployment and
+is not run automatically.

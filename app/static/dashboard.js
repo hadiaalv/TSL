@@ -422,13 +422,17 @@
     const target = root();
     if (!target || !currentUserRole) return;
     generation += 1;
+    const mine = generation;
     const role = currentUserRole;
     let me = null;
     try {
-      me = (await api("/api/auth/me")).user;
-    } catch {
+      me = window.TSLCurrentUser || (await api("/api/auth/me")).user;
+    } catch (error) {
+      target.innerHTML = `<div class="dash-error" role="alert"><span>Could not load the dashboard: ${text(error.message || "Connection error.")}</span><button type="button" class="ghost" data-retry-dashboard>Retry</button></div>`;
+      target.querySelector("[data-retry-dashboard]")?.addEventListener("click", () => render());
       return;
     }
+    if (mine !== generation) return;
     target.innerHTML = shell(role, me);
     target.querySelectorAll("[data-trigger]").forEach((button) => {
       button.addEventListener("click", () => document.querySelector(button.dataset.trigger)?.click());
@@ -438,7 +442,9 @@
       else if (role === "admin") await renderAdmin();
       else await renderOperator();
     } catch (error) {
-      target.insertAdjacentHTML("beforeend", `<div class="dash-error">${text(error.message)}</div>`);
+      if (mine === generation) {
+        target.insertAdjacentHTML("beforeend", `<div class="dash-error" role="alert">${text(error.message)}</div>`);
+      }
     }
   }
 

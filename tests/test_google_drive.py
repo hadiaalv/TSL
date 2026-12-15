@@ -16,7 +16,9 @@ from app.integrations.google_drive import (
     _read_file_content,
     fetch_brand_drive_files,
     fetch_recent_drive_files,
+    read_google_document,
 )
+from app.integrations.google_services import DRIVE_READ_SCOPE
 
 
 class GoogleDriveTests(unittest.TestCase):
@@ -931,6 +933,31 @@ class GoogleDriveTests(unittest.TestCase):
             .kwargs["ranges"][0]
         )
         self.assertEqual(requested_range, "'Large'!A1:AX500")
+
+    def test_brand_manual_document_is_not_truncated_at_drive_search_limit(self):
+        self.drive_files.get.return_value.execute.return_value = {
+            "id": "manual-doc",
+            "name": "Brand Manual",
+            "mimeType": "application/vnd.google-apps.document",
+            "webViewLink": "https://docs.google.com/document/d/manual-doc/edit",
+        }
+        self.drive_files.export.return_value.execute.return_value = "x" * 7000
+        with (
+            patch(
+                "app.db.get_google_token",
+                return_value={"token": "token", "scopes": [DRIVE_READ_SCOPE]},
+            ),
+            patch(
+                "app.integrations.google_services.load_credentials",
+                return_value=object(),
+            ),
+            patch("googleapiclient.discovery.build", return_value=self.service),
+        ):
+            result = read_google_document(self.user["id"], "manual-doc")
+            self.assertEqual(len(result["content"]), 7000)
+            self.drive_files.export.return_value.execute.return_value = "x" * 200001
+            with self.assertRaisesRegex(RuntimeError, "200,000-character sync limit"):
+                read_google_document(self.user["id"], "manual-doc")
 
     def test_drive_context_merge_preserves_manual_context_and_replaces_old_import(self):
         original = (

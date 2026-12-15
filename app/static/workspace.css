@@ -19,6 +19,9 @@
 .nav-more { margin-top: 6px; }
 .nav-more summary { padding: 8px 12px; cursor: pointer; color: var(--muted); font-size: .78rem; font-weight: 600; }
 .nav-more[open] summary { margin-bottom: 2px; }
+.pwa-notification-controls { display: grid; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.pwa-notification-controls > div { display: flex; flex-wrap: wrap; gap: 8px; }
+.pwa-notification-controls .notification-sync-note { margin: 0; font-size: .74rem; }
 
 /* Shared */
 .ws-root { display: grid; gap: 14px; }
@@ -1276,3 +1279,23 @@ a.posting-plan-link:hover { text-decoration: underline; }
 .publishing-event-brands legend { font-size: .78rem; font-weight: 600; padding: 0 .3rem; }
 .publishing-event-checks { display: flex; flex-wrap: wrap; gap: .35rem .9rem; max-height: 140px; overflow: auto; }
 .publishing-event-checks .check { display: inline-flex; align-items: center; gap: .3rem; font-size: .8rem; font-weight: 400; }
+
+.calendar-tabs { display: flex; flex-wrap: wrap; gap: .45rem; margin-bottom: 1rem; border-bottom: 1px solid var(--line); }
+.calendar-tab { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted); padding: .6rem .8rem; cursor: pointer; }
+.calendar-tab.active { border-bottom-color: var(--accent); color: var(--accent); font-weight: 600; }
+.brand-manual-content { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 8rem; padding: 1rem; border: 1px solid var(--line); border-radius: 10px; background: #fff; line-height: 1.65; }
+.brand-manual-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.international-day-list, .workflow-request-list { display: grid; gap: .7rem; }
+.international-day-card, .workflow-request-card { padding: .9rem 1rem; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.international-day-card h3, .workflow-request-card h3 { margin: 0 0 .35rem; }
+.international-day-meta { display: flex; flex-wrap: wrap; gap: .4rem .8rem; color: var(--muted); font-size: .82rem; }
+.workflow-request-form { display: grid; gap: .75rem; margin: 0 0 1rem; }
+.workflow-request-form .form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.workflow-request-form textarea { min-height: 5rem; resize: vertical; }
+.workflow-request-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
+.workflow-request-actions textarea { flex-basis: 100%; }
+@media (max-width: 640px) {
+  .workflow-request-form .form-row { grid-template-columns: minmax(0, 1fr); }
+  .calendar-tabs { overflow-x: auto; flex-wrap: nowrap; }
+  .calendar-tab { white-space: nowrap; }
+}

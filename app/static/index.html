@@ -3,17 +3,19 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#17294b" />
   <title>The Social Links · Workspace</title>
+  <link rel="manifest" href="/static/manifest.webmanifest" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css?v=20261211-mobile-notif1" />
-  <link rel="stylesheet" href="/static/workspace.css?v=20261206-plan-reports-session1" />
+  <link rel="stylesheet" href="/static/workspace.css?v=20261215-pwa1" />
   <link rel="stylesheet" href="/static/shell.css?v=20261127-corporate-ui1" />
   <link rel="stylesheet" href="/static/dashboard.css?v=20261206-dashboard-ui3" />
   <link rel="stylesheet" href="/static/corporate.css?v=20261206-workspace-details1" />
   <link rel="icon" type="image/png" href="/public/logo.png" />
-  <link rel="apple-touch-icon" href="/public/logo.png" />
+  <link rel="apple-touch-icon" href="/static/pwa-icon-512.png" />
 </head>
 <body>
   <div class="app">
@@ -33,15 +35,16 @@
         <p class="nav-label">Workspace</p>
         <a href="#home" data-route="home" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg></span><span>Dashboard</span></a>
         <a href="#tasks/mine" data-route="tasks/mine" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="10" r="3"/><path d="M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662"/></svg></span><span>My Tasks</span><em id="count-mine" class="count-badge hidden">0</em></a>
-        <a href="#tasks/all" data-route="tasks/all" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg></span><span>All Tasks</span><em id="open-work-count" class="count-badge">0</em></a>
         <a href="#brands" data-route="brands" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg></span><span>Brand Boards</span></a>
         <a href="#publishing-plan" data-route="publishing-plan" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true">🗓</span><span>Publishing Plan</span></a>
+        <a href="#brand-manual" data-route="brand-manual" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true">📘</span><span>Brand Manual</span></a>
         <div class="nav-group" id="nav-departments">
           <button type="button" class="nav-group-toggle" id="departments-toggle" aria-expanded="true"><span>Departments</span><span aria-hidden="true">▾</span></button>
           <div id="sidebar-departments" class="nav-group-body"></div>
         </div>
         <p class="nav-label">Activity</p>
         <a href="#approvals" data-route="approvals" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg></span><span>Approvals</span></a>
+        <a href="#requests" data-route="requests" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true">🗂</span><span>Task Requests</span></a>
         <a href="#notifications" data-route="notifications" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></span><span>Notifications</span><em id="count-notifications" class="count-badge hidden">0</em></a>
         <a href="#announcements" data-route="announcements" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true">📢</span><span>Announcements</span><em id="count-announcements" class="count-badge hidden" aria-label="Unread announcements">0</em></a>
         <a href="#attendance" data-route="attendance" class="sidebar-nav-link"><span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="m9 16 2 2 4-4"/></svg></span><span>Office Timer</span></a>
@@ -87,6 +90,13 @@
                 <h2>Notifications</h2>
                 <label class="sound-setting"><input id="notification-sound" type="checkbox" /> Sound</label>
               </div>
+              <div class="pwa-notification-controls">
+                <div>
+                  <button id="pwa-install" class="ghost hidden" type="button">Install app</button>
+                  <button id="push-toggle" class="ghost" type="button" disabled>Checking notification support…</button>
+                </div>
+                <p id="push-status" class="notification-sync-note" role="status" aria-live="polite">App notifications stay saved in the notification center.</p>
+              </div>
               <div class="notification-sync">
                 <p id="notification-sync-status" role="status" aria-live="polite">Checking for updates…</p>
               </div>
@@ -116,7 +126,7 @@
       </header>
 
       <section id="home-view" class="page-view">
-        <div id="dashboard-root" class="dash-root" aria-live="polite"></div>
+        <div id="dashboard-root" class="dash-root" aria-live="polite"><p class="muted" role="status">Loading your dashboard…</p></div>
         <div class="legacy-home" hidden>
         <section class="dashboard-panel summary-panel">
           <div class="section-heading"><div><span class="eyebrow">At a glance</span><h2>Overview</h2></div><a href="#work" class="text-link">View all work</a></div>
@@ -166,6 +176,11 @@
       </section>
 
       <section id="calendar-view" class="page-view hidden">
+        <nav class="calendar-tabs" role="tablist" aria-label="Events sections">
+          <button type="button" class="calendar-tab active" role="tab" aria-selected="true" data-calendar-tab="events">Events</button>
+          <button type="button" class="calendar-tab" role="tab" aria-selected="false" data-calendar-tab="international-days">International Days</button>
+        </nav>
+        <div id="calendar-events-tab" class="calendar-tab-panel">
         <section id="upcoming-events" class="dashboard-panel">
             <div class="section-heading">
               <div><span class="eyebrow">Plan ahead</span><h2>Upcoming Events</h2></div>
@@ -178,6 +193,19 @@
               <p class="muted">Loading events…</p>
             </div>
           </section>
+        </div>
+        <section id="international-days-tab" class="calendar-tab-panel hidden" role="tabpanel">
+          <div id="international-days-root" class="ws-root"></div>
+        </section>
+      </section>
+
+      <section id="brand-manual-view" class="page-view hidden">
+        <div class="section-heading brand-manual-heading">
+          <div><span class="eyebrow">Brand reference</span><h2 id="brand-manual-title">Brand Manual</h2>
+            <p id="brand-manual-sync-status" class="muted" role="status" aria-live="polite">Loading the latest synchronized document…</p></div>
+          <button id="brand-manual-sync" type="button" class="ghost sa-only hidden">Refresh from Google Docs</button>
+        </div>
+        <article id="brand-manual-content" class="brand-manual-content" aria-live="polite"></article>
       </section>
 
       <section id="ai-view" class="page-view hidden">
@@ -317,6 +345,10 @@
 
       <section id="reports-view" class="page-view hidden">
         <div id="reports-root" class="ws-root"></div>
+      </section>
+
+      <section id="requests-view" class="page-view hidden">
+        <div id="requests-root" class="ws-root"></div>
       </section>
 
       <section id="deptmgmt-view" class="page-view hidden">
@@ -543,6 +575,7 @@
       <label>Brand <select id="quick-task-brand" required></select></label>
       <label id="quick-task-department-label" class="admin-only hidden">Department <select id="quick-task-department"></select></label>
       <label>Due date <input id="quick-task-due" type="date" /></label>
+      <label id="quick-task-creatives-label" class="hidden">Number of Creatives Required <input id="quick-task-creatives-required" type="number" min="0" max="10000" value="0" /></label>
       <label class="approval-toggle"><input id="quick-task-requires-approval" type="checkbox" /> Requires approval</label>
       <label>Assign approval to <select id="quick-task-approver-user" disabled><option value="">Select approver</option></select></label>
       <label>External approver <input id="quick-task-approver" maxlength="160" placeholder="Optional external approver" /></label>
@@ -598,9 +631,9 @@
   </aside>
 
   <script src="/static/emoji.js?v=20261025-emoji"></script>
-  <script src="/static/app.js?v=20261211-sse-notif1"></script>
-  <script src="/static/workspace.js?v=20261211-notif-labels1"></script>
+  <script src="/static/app.js?v=20261215-dashboard-fast1"></script>
+  <script src="/static/workspace.js?v=20261211-workflows1"></script>
   <script src="/static/attendance.js?v=20261127-corporate-ui1"></script>
-  <script src="/static/dashboard.js?v=20261206-dashboard-ui3"></script>
+  <script src="/static/dashboard.js?v=20261215-dashboard-fast1"></script>
 </body>
 </html>

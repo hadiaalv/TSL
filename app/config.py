@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     google_drive_brand_folder_map: dict[str, str] = Field(default_factory=dict)
     google_drive_brand_file_map: dict[str, list[str]] = Field(default_factory=dict)
 
+    web_push_vapid_public_key: str = ""
+    web_push_vapid_private_key: str = ""
+    web_push_vapid_subject: str = ""
+
     whatsapp_access_token: str = ""
     whatsapp_phone_number_id: str = ""
     whatsapp_business_account_id: str = ""
