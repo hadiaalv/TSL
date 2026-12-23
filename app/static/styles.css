@@ -486,6 +486,36 @@ body {
   border: 1px solid var(--line); border-radius: 14px; padding: 1.2rem;
 }
 .modal-card-wide { width: min(640px, 94vw); }
+.pending-tasks-modal { z-index: 40; }
+.pending-tasks-card {
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+}
+.pending-tasks-card h2 { margin: 0; font-size: 1.2rem; }
+.pending-tasks-card > p { margin: 0; }
+.pending-task-list {
+  display: grid;
+  gap: .5rem;
+  max-height: min(58vh, 520px);
+  overflow-y: auto;
+}
+.pending-task-item {
+  display: grid;
+  gap: .2rem;
+  width: 100%;
+  padding: .75rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg-soft);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.pending-task-item:hover { border-color: var(--accent); }
+.pending-task-item span { color: var(--muted); font-size: .76rem; }
 .business-card {
   width: min(900px, 96vw);
   max-height: 94vh; display: flex; flex-direction: column; gap: .25rem;

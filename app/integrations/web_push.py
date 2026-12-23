@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import os
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from app import db
 from app.config import settings
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +32,70 @@ class PushDeliveryError(Exception):
     def __init__(self, status_code: int | None) -> None:
         self.status_code = status_code
         super().__init__(f"Push service returned {status_code or 'no status'}")
+
+
+def ensure_web_push_configuration() -> bool:
+    configured = (
+        settings.web_push_vapid_public_key,
+        settings.web_push_vapid_private_key,
+        settings.web_push_vapid_subject,
+    )
+    if all(configured):
+        return True
+    if any(configured):
+        logger.error(
+            "Web Push is disabled because only some VAPID settings are configured."
+        )
+        return False
+
+    key_path = Path(settings.data_dir) / "webpush-vapid-private.pem"
+    try:
+        descriptor = os.open(
+            key_path,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o600,
+        )
+    except FileExistsError:
+        pass
+    else:
+        private_key = ec.generate_private_key(ec.SECP256R1())
+        pem = private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        with os.fdopen(descriptor, "wb") as key_file:
+            key_file.write(pem)
+
+    try:
+        key_path.chmod(0o600)
+        private_key = serialization.load_pem_private_key(
+            key_path.read_bytes(),
+            password=None,
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        raise RuntimeError(
+            f"Could not load the persisted Web Push key at {key_path}."
+        ) from exc
+    if (
+        not isinstance(private_key, ec.EllipticCurvePrivateKey)
+        or not isinstance(private_key.curve, ec.SECP256R1)
+    ):
+        raise RuntimeError(f"The persisted Web Push key at {key_path} is not P-256.")
+
+    public_key = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.X962,
+        format=serialization.PublicFormat.UncompressedPoint,
+    )
+    settings.web_push_vapid_private_key = str(key_path)
+    settings.web_push_vapid_public_key = (
+        base64.urlsafe_b64encode(public_key).decode("ascii").rstrip("=")
+    )
+    settings.web_push_vapid_subject = (
+        settings.public_base_url.rstrip("/") or "mailto:webpush@localhost"
+    )
+    logger.info("Web Push VAPID key is ready from the persistent data directory.")
+    return True
 
 
 def valid_push_endpoint(endpoint: str) -> bool:
@@ -93,10 +162,19 @@ def process_web_push_outbox() -> int:
 
     delivered = 0
     for item in db.claim_web_push_outbox(limit=5):
+        body = str(item["body"] or "").strip()
+        context = [
+            f"From {item['actor_name']}" if item["actor_name"] else "",
+            f"Task: {item['task_title']}" if item["task_title"] else "",
+        ]
+        context_text = " · ".join(value for value in context if value)
+        if context_text:
+            body = f"{body}\n{context_text}" if body else context_text
         payload = {
             "notification_id": str(item["notification_id"]),
             "title": str(item["title"])[:160],
-            "body": str(item["body"])[:320],
+            "body": body[:320],
+            "created_at": str(item["created_at"]),
             "target_url": _local_target_url(str(item["target_url"] or "")),
         }
         try:

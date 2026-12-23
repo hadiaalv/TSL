@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hmac
 import base64
 import json
@@ -11,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
@@ -66,6 +66,10 @@ app = FastAPI(
 _task_reminder_scheduler_thread: Optional[threading.Thread] = None
 _task_reminder_scheduler_stop = threading.Event()
 _task_reminder_scheduler_lock = threading.Lock()
+SLACK_NOTIFICATION_SYNC_INTERVAL_SECONDS = 300
+_international_days_refresh_lock = threading.Lock()
+_international_days_last_refresh_date: Optional[date] = None
+INTERNATIONAL_DAYS_TIMEZONE = ZoneInfo("Asia/Karachi")
 
 
 def _google():
@@ -167,6 +171,9 @@ app.add_middleware(
 @app.on_event("startup")
 def startup() -> None:
     db.init_db()
+    from app.integrations.web_push import ensure_web_push_configuration
+
+    ensure_web_push_configuration()
 
     if settings.auth_username and settings.auth_password:
         created = db.ensure_bootstrap_admin(
@@ -219,6 +226,7 @@ def startup() -> None:
 
 
 def _run_task_reminder_scheduler() -> None:
+    last_slack_sync_at = 0.0
     while not _task_reminder_scheduler_stop.is_set():
         try:
             db.process_task_reminders()
@@ -230,13 +238,82 @@ def _run_task_reminder_scheduler() -> None:
             logging.getLogger(__name__).exception(
                 "International day reminder scheduler pass failed"
             )
+        if time.monotonic() - last_slack_sync_at >= SLACK_NOTIFICATION_SYNC_INTERVAL_SECONDS:
+            last_slack_sync_at = time.monotonic()
+            try:
+                for slack_user_id in db.list_slack_user_ids():
+                    try:
+                        _sync_slack_notifications(slack_user_id)
+                    except Exception:
+                        logging.getLogger(__name__).exception(
+                            "Slack notification sync failed user_id=%s", slack_user_id
+                        )
+            except Exception:
+                logging.getLogger(__name__).exception("Slack notification sync pass failed")
         try:
             from app.integrations.web_push import process_web_push_outbox
 
             process_web_push_outbox()
         except Exception:
             logging.getLogger(__name__).exception("Web Push delivery pass failed")
+        _maybe_refresh_international_days()
         _task_reminder_scheduler_stop.wait(60)
+
+
+def _fetch_international_day_sources(today: date) -> list[dict[str, str]]:
+    from app.integrations.popular_observances import (
+        fetch_upcoming_observances as fetch_popular_observances,
+    )
+    from app.integrations.un_observances import (
+        fetch_upcoming_observances as fetch_un_observances,
+    )
+
+    events: dict[str, dict[str, str]] = {}
+    failures: list[str] = []
+    for source_name, fetch in (
+        ("Days Of The Year", fetch_popular_observances),
+        ("United Nations", fetch_un_observances),
+    ):
+        try:
+            for item in fetch(today=today):
+                events[item["source_key"]] = item
+        except RuntimeError as exc:
+            failures.append(f"{source_name}: {exc}")
+            logging.getLogger(__name__).warning(
+                "International day source refresh failed source=%s error=%s",
+                source_name,
+                exc,
+            )
+    if not events:
+        raise RuntimeError("; ".join(failures) or "No events were returned by the sources.")
+    return sorted(
+        events.values(),
+        key=lambda item: (item["event_date"], item["title"].casefold()),
+    )
+
+
+def _maybe_refresh_international_days() -> None:
+    global _international_days_last_refresh_date
+    today = datetime.now(INTERNATIONAL_DAYS_TIMEZONE).date()
+    with _international_days_refresh_lock:
+        if _international_days_last_refresh_date == today:
+            return
+        _international_days_last_refresh_date = today
+    try:
+        items = _fetch_international_day_sources(today)
+        db.upsert_international_day_sources(items)
+    except (RuntimeError, sqlite3.Error):
+        logging.getLogger(__name__).exception(
+            "Automatic international day refresh failed; retaining stored events"
+        )
+
+
+def _mark_international_days_refreshed() -> None:
+    global _international_days_last_refresh_date
+    with _international_days_refresh_lock:
+        _international_days_last_refresh_date = datetime.now(
+            INTERNATIONAL_DAYS_TIMEZONE
+        ).date()
 
 
 @app.on_event("shutdown")
@@ -301,6 +378,10 @@ class DueDateChangeRequestIn(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
 
 
+class PublishingSheetConflictResolveIn(BaseModel):
+    choice: str = Field(pattern=r"^(dashboard|sheet)$")
+
+
 class WorkflowDecisionIn(BaseModel):
     action: str = Field(pattern=r"^(approve|reject)$")
     reason: str = Field(default="", max_length=2000)
@@ -322,6 +403,7 @@ class VerbalTaskRequestIn(BaseModel):
 class InternationalDayIn(BaseModel):
     title: str = Field(min_length=1, max_length=180)
     event_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    category: str = Field(default="Observance", max_length=80)
     description: str = Field(default="", max_length=5000)
     source_url: str = Field(default="", max_length=1000)
     business_ids: list[str] = Field(default_factory=list, max_length=100)
@@ -389,6 +471,16 @@ class BrandSopPatch(BaseModel):
     title: Optional[str] = Field(default=None, min_length=1, max_length=160)
     content: Optional[str] = Field(default=None, max_length=20000)
     url: Optional[str] = Field(default=None, max_length=500)
+
+
+class BrandSopChecklistItemIn(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+
+
+class BrandSopChecklistItemPatch(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=1, max_length=240)
+    completed: Optional[bool] = None
+    position: Optional[int] = Field(default=None, ge=0)
 
 
 class WorkspaceEventIn(BaseModel):
@@ -580,20 +672,28 @@ def api_login(
     request: Request,
     body: LoginIn,
 ) -> dict[str, Any]:
+    login_started = time.perf_counter()
+    lookup_started = time.perf_counter()
     user = db.get_user_by_username(
         body.username
     )
+    lookup_ms = (time.perf_counter() - lookup_started) * 1000
 
     if not user or user.get("status") != "active":
+        _log_slow_login(login_started, lookup_ms, 0)
         raise HTTPException(
             401,
             "Invalid username or password",
         )
 
-    if not auth.verify_password(
+    verification_started = time.perf_counter()
+    password_valid = auth.verify_password(
         body.password,
         user["password_hash"],
-    ):
+    )
+    password_ms = (time.perf_counter() - verification_started) * 1000
+    if not password_valid:
+        _log_slow_login(login_started, lookup_ms, password_ms)
         raise HTTPException(
             401,
             "Invalid username or password",
@@ -613,11 +713,24 @@ def api_login(
         request,
         user,
     )
+    _log_slow_login(login_started, lookup_ms, password_ms)
 
     return {
         "ok": True,
         "user": auth.public_user(user),
     }
+
+
+def _log_slow_login(started_at: float, lookup_ms: float, password_ms: float) -> None:
+    elapsed_ms = (time.perf_counter() - started_at) * 1000
+    if elapsed_ms >= 2000:
+        logging.getLogger(__name__).warning(
+            "Slow login request elapsed_ms=%.0f user_lookup_ms=%.0f "
+            "password_check_ms=%.0f",
+            elapsed_ms,
+            lookup_ms,
+            password_ms,
+        )
 
 
 @app.post("/api/auth/logout")
@@ -1436,6 +1549,77 @@ def delete_brand_sop(request: Request, business_id: str, sop_id: str) -> dict[st
     return {"ok": True}
 
 
+@app.post("/api/businesses/{business_id}/sops/{sop_id}/checklist")
+def add_brand_sop_checklist_item(
+    request: Request,
+    business_id: str,
+    sop_id: str,
+    body: BrandSopChecklistItemIn,
+) -> dict[str, Any]:
+    actor = auth.require_super_admin(request)
+    if not db.get_brand_sop(business_id, sop_id):
+        raise HTTPException(404, "SOP not found")
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(422, "Checklist item is required.")
+    item = db.add_brand_sop_checklist_item(
+        business_id,
+        sop_id,
+        title,
+        created_by=str(actor["id"]),
+    )
+    if not item:
+        raise HTTPException(404, "SOP not found")
+    return item
+
+
+@app.patch("/api/businesses/{business_id}/sops/{sop_id}/checklist/{item_id}")
+def update_brand_sop_checklist_item(
+    request: Request,
+    business_id: str,
+    sop_id: str,
+    item_id: str,
+    body: BrandSopChecklistItemPatch,
+) -> dict[str, Any]:
+    actor = auth.require_user(request)
+    _require_business_access(actor, business_id)
+    title = None
+    if body.title is not None:
+        auth.require_super_admin(request)
+        title = body.title.strip()
+        if not title:
+            raise HTTPException(422, "Checklist item is required.")
+    if body.position is not None:
+        auth.require_super_admin(request)
+    if title is None and body.completed is None and body.position is None:
+        raise HTTPException(422, "Provide an item title, completion state, or position.")
+    item = db.update_brand_sop_checklist_item(
+        business_id,
+        sop_id,
+        item_id,
+        title=title,
+        completed=body.completed,
+        position=body.position,
+        actor_user_id=str(actor["id"]),
+    )
+    if not item:
+        raise HTTPException(404, "Checklist item not found.")
+    return item
+
+
+@app.delete("/api/businesses/{business_id}/sops/{sop_id}/checklist/{item_id}")
+def delete_brand_sop_checklist_item(
+    request: Request,
+    business_id: str,
+    sop_id: str,
+    item_id: str,
+) -> dict[str, bool]:
+    auth.require_super_admin(request)
+    if not db.delete_brand_sop_checklist_item(business_id, sop_id, item_id):
+        raise HTTPException(404, "Checklist item not found.")
+    return {"ok": True}
+
+
 @app.post("/api/businesses/{business_id}/visit")
 def visit_business(request: Request, business_id: str) -> dict[str, bool]:
     user = auth.require_user(request)
@@ -1592,37 +1776,47 @@ def delete_workspace_event(request: Request, event_id: str) -> dict[str, bool]:
 def brand_manual(request: Request) -> dict[str, Any]:
     auth.require_user(request)
     cached = db.get_brand_manual_cache()
-    if not cached:
-        return {
-            "title": "Brand Manual",
-            "content": "",
-            "source_url": BRAND_MANUAL_SOURCE_URL,
-            "synced_at": None,
-            "synced_by": None,
-        }
-    return cached
+    return {
+        "title": (cached or {}).get("title") or "Brand Manual",
+        "source_url": BRAND_MANUAL_SOURCE_URL,
+        "synced_at": (cached or {}).get("synced_at"),
+        "synced_by": (cached or {}).get("synced_by"),
+    }
+
+
+@app.get("/api/brand-manual/link")
+def brand_manual_link(
+    request: Request,
+    brand_name: str = Query(min_length=1, max_length=160),
+) -> dict[str, str]:
+    auth.require_user(request)
+    tab = db.get_brand_manual_tab(brand_name)
+    url = BRAND_MANUAL_SOURCE_URL
+    if tab:
+        url = f"{BRAND_MANUAL_SOURCE_URL}?tab=t.{tab['tab_id']}"
+    return {"url": url, "tab_name": tab["brand_name"] if tab else ""}
 
 
 @app.post("/api/brand-manual/sync")
 def sync_brand_manual(request: Request) -> dict[str, Any]:
     actor = auth.require_super_admin(request)
-    from app.integrations.google_drive import read_google_document
+    from app.integrations.google_drive import read_google_document_tabs
 
     try:
-        document = read_google_document(
+        document = read_google_document_tabs(
             str(actor["id"]), BRAND_MANUAL_DOCUMENT_ID
         )
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc
-    if not document["content"].strip():
-        raise HTTPException(502, "Google Drive returned an empty Brand Manual; the cache was not changed.")
-    return db.save_brand_manual_cache(
+    db.save_brand_manual_tabs(document["tabs"])
+    db.save_brand_manual_cache(
         document_id=BRAND_MANUAL_DOCUMENT_ID,
-        source_url=document["source_url"] or BRAND_MANUAL_SOURCE_URL,
+        source_url=BRAND_MANUAL_SOURCE_URL,
         title=document["title"],
-        content=document["content"],
+        content="",
         synced_by=str(actor["id"]),
     )
+    return {"title": document["title"], "tabs_synced": len(document["tabs"])}
 
 
 def _validate_international_day_links(
@@ -1667,7 +1861,10 @@ def _international_day_payload(
     except ValueError as exc:
         raise HTTPException(422, "event_date must be a valid YYYY-MM-DD date.") from exc
     title = body.title.strip()
+    category = body.category.strip()
     source_url = body.source_url.strip()
+    if not category:
+        raise HTTPException(422, "Event category cannot be empty.")
     if source_url:
         parsed = urlparse(source_url)
         if parsed.scheme != "https" or not parsed.hostname:
@@ -1678,6 +1875,7 @@ def _international_day_payload(
     return {
         "title": title,
         "event_date": event_date,
+        "category": category,
         "description": body.description.strip(),
         "source_url": source_url,
         "source_name": "Manual",
@@ -1696,8 +1894,9 @@ def international_days(
     limit: int = Query(default=250, ge=1, le=500),
 ) -> list[dict[str, Any]]:
     actor = auth.require_user(request)
+    today = datetime.now(INTERNATIONAL_DAYS_TIMEZONE).date()
     days = db.list_international_days(
-        from_date=None if include_past else date.today().isoformat(),
+        from_date=None if include_past else today.isoformat(),
         limit=limit,
     )
     visible_business_ids = (
@@ -1705,7 +1904,7 @@ def international_days(
     )
     for item in days:
         item["days_remaining"] = (
-            date.fromisoformat(item["event_date"]) - date.today()
+            date.fromisoformat(item["event_date"]) - today
         ).days
         if not auth.is_super_admin(actor):
             visible_brands = [
@@ -1735,16 +1934,18 @@ def international_days(
 @app.post("/api/international-days/sync")
 def sync_international_days(request: Request) -> dict[str, Any]:
     auth.require_roles(request, "admin", "super_admin")
-    from app.integrations.un_observances import fetch_upcoming_observances
-
     try:
-        items = fetch_upcoming_observances()
+        items = _fetch_international_day_sources(
+            datetime.now(INTERNATIONAL_DAYS_TIMEZONE).date()
+        )
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc
+    result = db.upsert_international_day_sources(items)
+    _mark_international_days_refreshed()
     return {
-        **db.upsert_international_day_sources(items),
+        **result,
         "total": len(items),
-        "source": "United Nations",
+        "source": "Days Of The Year and United Nations",
     }
 
 
@@ -2226,15 +2427,24 @@ def create_task(
                 target_url=f"/?task={task['id']}",
             )
         else:
-            db.notify_super_admins(
-                "task_request",
-                f"Task request needs review: {task['title']}",
-                f"{actor.get('display_name') or actor['username']} requested work for {task.get('business_name') or 'General'}.",
-                str(actor["id"]),
-                source_id=f"{task['id']}:triage-request",
-                task_id=task["id"],
-                target_url=f"/?task={task['id']}",
+            reviewer = next(
+                (
+                    user for user in db.list_users(include_inactive=False)
+                    if user["role"] == "super_admin" and user["id"] != str(actor["id"])
+                ),
+                None,
             )
+            if reviewer:
+                db.notify_user(
+                    str(reviewer["id"]),
+                    "task_request",
+                    f"Task request needs review: {task['title']}",
+                    f"{actor.get('display_name') or actor['username']} requested work for {task.get('business_name') or 'General'}.",
+                    str(actor["id"]),
+                    source_id=f"{task['id']}:triage-request",
+                    task_id=task["id"],
+                    target_url=f"/?task={task['id']}",
+                )
         return db.get_task(task["id"]) or task
     if requires_approval:
         approval = db.create_approval(
@@ -2257,24 +2467,34 @@ def create_task(
             target_url=f"/?task={task['id']}",
         )
     elif approver_name:
+        reviewer = next(
+            (
+                user for user in db.list_users(include_inactive=False)
+                if user["role"] == "super_admin" and user["id"] != str(actor["id"])
+            ),
+            None,
+        )
         approval = db.create_approval(
             summary=f"Approval requested for task: {task['title']}",
             action_type="task_approval",
             business_id=business_id,
             task_id=task["id"],
             payload={"approver_name": approver_name},
+            approver_user_id=str(reviewer["id"]) if reviewer else None,
             actor_user_id=str(actor["id"]),
             previous_status=task["status"],
         )
-        db.notify_super_admins(
-            "approval",
-            f"Approval needed: {approver_name}",
-            f"{task['title']} · {task.get('business_name') or 'General'}",
-            str(actor["id"]),
-            source_id=f"{approval['id']}:requested",
-            task_id=task["id"],
-            target_url=f"/?task={task['id']}",
-        )
+        if reviewer:
+            db.notify_user(
+                str(reviewer["id"]),
+                "approval",
+                f"Approval needed: {approver_name}",
+                f"{task['title']} · {task.get('business_name') or 'General'}",
+                str(actor["id"]),
+                source_id=f"{approval['id']}:requested",
+                task_id=task["id"],
+                target_url=f"/?task={task['id']}",
+            )
     event_type = "review" if task.get("status") == "waiting_on" else "assignment"
     db.notify_task_event(task["id"], event_type, assignee_ids, str(actor["id"]))
     return db.get_task(task["id"]) or task
@@ -2310,7 +2530,7 @@ def create_verbal_task_request(
     request: Request,
     body: VerbalTaskRequestIn,
 ) -> dict[str, Any]:
-    actor = auth.require_roles(request, "operator")
+    actor = auth.require_roles(request, "operator", "admin")
     title = body.title.strip()
     description = body.description.strip()
     verbally_assigned_by = body.verbally_assigned_by.strip()
@@ -2337,6 +2557,43 @@ def create_verbal_task_request(
         raise HTTPException(422, str(exc.detail)) from exc
     if len(assignee_ids) != 1:
         raise HTTPException(422, "Choose an active assignee in this department.")
+    department_members = db.list_department_members(body.department_id)
+    lead_id = str(department.get("lead_user_id") or "")
+    approver = next(
+        (
+            member
+            for member in department_members
+            if member["id"] == lead_id
+            and member["status"] == "active"
+            and member["id"] != str(actor["id"])
+        ),
+        None,
+    )
+    if not approver:
+        approver = next(
+            (
+                member
+                for member in department_members
+                if member["role"] in ("admin", "super_admin")
+                and member["status"] == "active"
+                and member["id"] != str(actor["id"])
+            ),
+            None,
+        )
+    if not approver:
+        approver = next(
+            (
+                user
+                for user in db.list_users(include_inactive=False)
+                if user["role"] == "super_admin" and user["id"] != str(actor["id"])
+            ),
+            None,
+        )
+    if not approver:
+        raise HTTPException(
+            409,
+            "Assign a department lead or manager before submitting this request.",
+        )
     result = db.create_verbal_task_request(
         title=title,
         description=description,
@@ -2349,31 +2606,21 @@ def create_verbal_task_request(
         priority=body.priority,
         notes=body.notes.strip(),
         requested_by=str(actor["id"]),
+        assigned_approver_user_id=str(approver["id"]),
     )
-    lead_id = department.get("lead_user_id")
     message = (
         f"{actor.get('display_name') or actor['username']} submitted a verbally "
         f"assigned task for {result['intended_assignee_name']}."
     )
-    if lead_id and str(lead_id) != str(actor["id"]):
-        db.notify_user(
-            str(lead_id),
-            "task_request",
-            f"Verbal task request needs review: {title}",
-            message,
-            str(actor["id"]),
-            source_id=f"verbal-task-request:{result['id']}:pending",
-            target_url="/#requests",
-        )
-    else:
-        db.notify_super_admins(
-            "task_request",
-            f"Verbal task request needs review: {title}",
-            message,
-            str(actor["id"]),
-            source_id=f"verbal-task-request:{result['id']}:pending",
-            target_url="/#requests",
-        )
+    db.notify_user(
+        str(approver["id"]),
+        "task_request",
+        f"Verbal task request needs review: {title}",
+        message,
+        str(actor["id"]),
+        source_id=f"verbal-task-request:{result['id']}:pending",
+        target_url="/#requests",
+    )
     return result
 
 
@@ -2387,14 +2634,8 @@ def decide_verbal_task_request(
     existing = db.get_verbal_task_request(request_id)
     if not existing:
         raise HTTPException(404, "Verbal task request not found.")
-    department_id = str(existing["department_id"])
-    department_manager = (
-        auth.can_manage_tasks(actor)
-        and department_id in db.user_department_ids(str(actor["id"]))
-    )
-    department_lead = department_id in db.led_department_ids(str(actor["id"]))
-    if not auth.is_super_admin(actor) and not department_manager and not department_lead:
-        raise HTTPException(403, "Only an authorized manager or department lead can decide this request.")
+    if str(existing["assigned_approver_user_id"] or "") != str(actor["id"]):
+        raise HTTPException(403, "Only the assigned approver can decide this request.")
     if body.action == "reject" and not body.reason.strip():
         raise HTTPException(422, "A reason is required when rejecting a verbal task request.")
     try:
@@ -3323,43 +3564,10 @@ def read_announcement(request: Request, announcement_id: str) -> dict[str, bool]
 
 
 @app.get("/api/notifications/stream")
-async def notification_stream(request: Request) -> StreamingResponse:
-    """Server-Sent Events stream: emits a refresh ping whenever the user's
-    notification inbox changes. Clients should still keep a slow poll as a
-    fallback so no notification is missed if the stream drops."""
-    user = auth.require_user(request)
-    user_id = str(user["id"])
-
-    async def events():
-        last_version: Optional[str] = None
-        ticks = 0
-        while True:
-            if await request.is_disconnected():
-                break
-            try:
-                version = await asyncio.to_thread(
-                    db.notifications_version, user_id, user
-                )
-            except Exception:
-                version = None
-            if version is not None and version != last_version:
-                last_version = version
-                payload = json.dumps({"type": "refresh", "version": version})
-                yield f"data: {payload}\n\n"
-            ticks += 1
-            if ticks % 8 == 0:
-                yield ": ping\n\n"
-            await asyncio.sleep(2)
-
-    return StreamingResponse(
-        events(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
-        },
-    )
+def notification_stream(request: Request) -> Response:
+    auth.require_user(request)
+    # Stop legacy EventSource clients; the dashboard uses bounded polling.
+    return Response(status_code=204)
 
 
 @app.get("/api/notifications")
@@ -3733,13 +3941,13 @@ class SlackMessageIn(BaseModel):
 
 @app.get("/api/slack/status")
 def slack_status(request: Request) -> dict[str, Any]:
-    user = auth.require_task_manager(request)
+    user = auth.require_user(request)
     return _slack().status(str(user["id"]))
 
 
 @app.get("/api/slack/auth")
 def slack_auth(request: Request):
-    user = auth.require_task_manager(request)
+    user = auth.require_user(request)
     try:
         return RedirectResponse(_slack().auth_url(str(user["id"])))
     except RuntimeError as e:
@@ -3748,7 +3956,7 @@ def slack_auth(request: Request):
 
 @app.get("/api/slack/file")
 def slack_file(request: Request, url: str, download: bool = False):
-    user = auth.require_task_manager(request)
+    user = auth.require_user(request)
     res = _slack_call(_slack().fetch_file, str(user["id"]), url)
     ctype = res.headers.get("content-type", "application/octet-stream")
     if ctype.startswith("text/html"):
@@ -3760,10 +3968,7 @@ def slack_file(request: Request, url: str, download: bool = False):
     return Response(content=res.content, media_type=ctype, headers=headers)
 
 
-@app.get("/api/slack/unread")
-def slack_unread(request: Request) -> dict[str, Any]:
-    user = auth.require_task_manager(request)
-    uid = str(user["id"])
+def _sync_slack_notifications(uid: str) -> dict[str, Any]:
     items = _slack_call(_slack().unread, uid)
     for cid, info in items.items():
         where = "" if info["kind"] == "dm" else f" in {'#' if info['kind'] == 'channel' else ''}{info['name']}"
@@ -3771,9 +3976,15 @@ def slack_unread(request: Request) -> dict[str, Any]:
             uid,
             f"{cid}:{info['ts']}",
             f"Slack: {info['user']}{where}",
-            info["text"],
+            f"{info['count']} new message{'s' if info['count'] != 1 else ''}. {info['text']}",
         )
-    return {"items": items}
+    return items
+
+
+@app.get("/api/slack/unread")
+def slack_unread(request: Request) -> dict[str, Any]:
+    user = auth.require_user(request)
+    return {"items": _slack().unread_cached(str(user["id"]))}
 
 
 @app.get("/api/slack/callback")
@@ -3796,26 +4007,26 @@ def slack_callback(
 
 @app.post("/api/slack/disconnect")
 def slack_disconnect(request: Request) -> dict[str, Any]:
-    user = auth.require_task_manager(request)
+    user = auth.require_user(request)
     _slack().disconnect(str(user["id"]))
     return {"ok": True, "connected": False}
 
 
 @app.get("/api/slack/conversations")
 def slack_conversations(request: Request) -> list[dict[str, Any]]:
-    user = auth.require_task_manager(request)
+    user = auth.require_user(request)
     return _slack_call(_slack().list_conversations, str(user["id"]))
 
 
 @app.get("/api/slack/messages")
 def slack_messages(request: Request, channel: str) -> list[dict[str, Any]]:
-    user = auth.require_task_manager(request)
+    user = auth.require_user(request)
     return _slack_call(_slack().list_messages, str(user["id"]), channel)
 
 
 @app.get("/api/slack/replies")
 def slack_replies(request: Request, channel: str, ts: str) -> list[dict[str, Any]]:
-    user = auth.require_task_manager(request)
+    user = auth.require_user(request)
     return _slack_call(_slack().list_replies, str(user["id"]), channel, ts)
 
 
@@ -3828,7 +4039,7 @@ class SlackReactionIn(BaseModel):
 
 @app.post("/api/slack/reactions")
 def slack_reaction(body: SlackReactionIn, request: Request) -> dict[str, Any]:
-    user = auth.require_task_manager(request)
+    user = auth.require_user(request)
     _slack_call(_slack().set_reaction, str(user["id"]), body.channel, body.ts, body.name, body.remove)
     return {"ok": True}
 
@@ -3844,7 +4055,7 @@ async def slack_upload(
     thread_ts: Optional[str] = Form(None, max_length=40),
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
-    user = auth.require_task_manager(request)
+    user = auth.require_user(request)
     content = await file.read(SLACK_MAX_UPLOAD + 1)
     if not content:
         raise HTTPException(400, "The file is empty.")
@@ -3858,7 +4069,7 @@ async def slack_upload(
 
 @app.post("/api/slack/messages")
 def slack_send(body: SlackMessageIn, request: Request) -> dict[str, Any]:
-    user = auth.require_task_manager(request)
+    user = auth.require_user(request)
     return _slack_call(_slack().post_message, str(user["id"]), body.channel, body.text.strip(), body.thread_ts)
 
 
@@ -4056,13 +4267,53 @@ def _plan_brand_key(value: Any) -> str:
     return " ".join(str(value or "").casefold().split())
 
 
+def _write_plan_fields_to_sheet(
+    actor_id: str,
+    brand_name: str,
+    expected_row: dict[str, Any],
+    updates: dict[str, str],
+) -> dict[str, Any]:
+    stored = db.google_sheet_sync_settings()
+    spreadsheet_id = str(stored.get("spreadsheet_id") or "")
+    if not spreadsheet_id or not updates:
+        return {"conflicts": [], "updated_fields": 0}
+    google = _google()
+    try:
+        credentials = google.load_credentials(actor_id)
+    except google.GoogleConnectionError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not credentials:
+        raise HTTPException(409, "Connect Google before editing the synced Publishing Plan.")
+    if google.SHEETS_EDIT_SCOPE not in (credentials.scopes or []):
+        raise HTTPException(
+            409,
+            "Reconnect Google and approve Google Sheets edit access before changing synced plan data.",
+        )
+    from app.integrations.google_sheet_import import update_master_plan_sheet_fields
+    from google.auth.exceptions import TransportError
+    from googleapiclient.errors import HttpError
+
+    try:
+        return update_master_plan_sheet_fields(
+            credentials=credentials,
+            spreadsheet_id=spreadsheet_id,
+            brand_name=brand_name,
+            expected_row=expected_row,
+            updates=updates,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except (HttpError, TransportError, OSError) as exc:
+        raise HTTPException(502, "Google Sheets could not be reached. The dashboard change was not saved.") from exc
+
+
 @app.get("/api/publishing-plan")
 def publishing_plan(
     request: Request,
     status: Optional[str] = None,
     event_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    auth.require_user(request)
+    viewer = auth.require_user(request)
     if status not in (None, "", "active", "closed"):
         raise HTTPException(422, "status must be active or closed")
     rows_by_key = {
@@ -4176,6 +4427,8 @@ def publishing_plan(
         "brand_rows": brand_rows,
         "events": events_payload,
         "last_sheet_sync_at": db.google_sheet_sync_settings().get("last_synced_at"),
+        "sheet_conflicts": db.list_publishing_sheet_conflicts()
+        if auth.is_super_admin(viewer) else [],
         "metrics": {
             "brand_count": len(brand_rows),
             "status_counts": status_counts,
@@ -4217,6 +4470,24 @@ def save_publishing_plan_brand(
         fields[field] = value
 
     existing = db.get_master_plan_row(brand_name) or {}
+    sheet_updates = {
+        field: str(fields[field] or "")
+        for field in (
+            "graphics_checked_by",
+            "sale_status",
+            "graphics_till_date_iso",
+            "planning_till_date_iso",
+            "status",
+            "planning_due_date_iso",
+            "planning_date_request",
+            "planning_request_status",
+            "graphics_due_date_iso",
+            "graphics_request_status",
+            "social_scheduling_due_date_iso",
+            "social_scheduling_issue",
+        )
+        if str(fields[field] or "") != str(existing.get(field) or "")
+    }
     due_date_changes = []
     for field in date_fields:
         previous_date = str(existing.get(field) or "").strip()
@@ -4243,12 +4514,18 @@ def save_publishing_plan_brand(
         "social_scheduling_due_date": fields["social_scheduling_due_date_iso"],
         "manual_entry": True,
     }
+    sheet_result = _write_plan_fields_to_sheet(
+        str(actor["id"]), brand_name, existing, sheet_updates
+    )
     db.upsert_master_plan_manual_row(
         row,
         due_date_changes=due_date_changes,
         actor_user_id=str(actor["id"]),
     )
-    return {"ok": True, "brand_name": brand_name}
+    conflicts = sheet_result.get("conflicts") or []
+    if conflicts:
+        db.save_publishing_sheet_conflicts(brand_name, conflicts)
+    return {"ok": True, "brand_name": brand_name, "sheet_conflicts": conflicts}
 
 
 @app.get("/api/publishing-plan/due-date-requests")
@@ -4264,6 +4541,9 @@ def publishing_plan_due_date_requests(
     return db.list_publishing_due_date_requests(
         status=status or None,
         requester_user_id=None if auth.is_super_admin(actor) else str(actor["id"]),
+        assigned_approver_user_id=(
+            str(actor["id"]) if auth.is_super_admin(actor) else None
+        ),
     )
 
 
@@ -4293,6 +4573,15 @@ def request_publishing_due_date_change(
         raise HTTPException(404, "The brand does not have an assigned locked due date.")
     if new_date == previous_date:
         raise HTTPException(422, "Choose a different date.")
+    reviewer = next(
+        (
+            user for user in db.list_users(include_inactive=False)
+            if user["role"] == "super_admin"
+        ),
+        None,
+    )
+    if not reviewer:
+        raise HTTPException(409, "No active super admin is available to approve this request.")
     try:
         result = db.create_publishing_due_date_request(
             brand_name=brand_name,
@@ -4300,11 +4589,13 @@ def request_publishing_due_date_change(
             previous_date=previous_date,
             new_date=new_date,
             requester_user_id=str(actor["id"]),
+            assigned_approver_user_id=str(reviewer["id"]),
             reason=body.reason.strip(),
         )
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
-    db.notify_super_admins(
+    db.notify_user(
+        str(result["assigned_approver_user_id"]),
         "approval",
         f"Due-date change request: {brand_name}",
         f"{actor.get('display_name') or actor['username']} requested "
@@ -4312,7 +4603,7 @@ def request_publishing_due_date_change(
         f"{previous_date} → {new_date}. Reason: {body.reason.strip()}",
         str(actor["id"]),
         source_id=f"due-date-request:{result['id']}",
-        target_url="/#publishing-plan",
+        target_url="/#requests",
     )
     return result
 
@@ -4323,9 +4614,26 @@ def decide_publishing_due_date_change(
     request_id: str,
     body: WorkflowDecisionIn,
 ) -> dict[str, Any]:
-    actor = auth.require_super_admin(request)
+    actor = auth.require_user(request)
+    existing = db.list_publishing_due_date_requests(
+        status="pending",
+        assigned_approver_user_id=str(actor["id"]),
+    )
+    request_row = next((row for row in existing if row["id"] == request_id), None)
+    if not request_row:
+        raise HTTPException(404, "Due-date request not found.")
+    if not auth.is_super_admin(actor):
+        raise HTTPException(403, "Only the assigned super admin can decide this request.")
     if body.action == "reject" and not body.reason.strip():
         raise HTTPException(422, "A reason is required when rejecting a due-date request.")
+    sheet_result = {"conflicts": []}
+    if body.action == "approve":
+        sheet_result = _write_plan_fields_to_sheet(
+            str(actor["id"]),
+            str(request_row["brand_name"]),
+            {str(request_row["field_name"]): str(request_row["previous_date"])},
+            {str(request_row["field_name"]): str(request_row["new_date"])},
+        )
     try:
         result = db.decide_publishing_due_date_request(
             request_id,
@@ -4337,6 +4645,11 @@ def decide_publishing_due_date_change(
         raise HTTPException(409, str(exc)) from exc
     if not result:
         raise HTTPException(404, "Due-date request not found.")
+    if sheet_result.get("conflicts"):
+        db.save_publishing_sheet_conflicts(
+            str(request_row["brand_name"]),
+            sheet_result["conflicts"],
+        )
     decision = "approved" if body.action == "approve" else "rejected"
     if result.get("requester_user_id"):
         db.notify_user(
@@ -4361,6 +4674,52 @@ def publishing_plan_sync(request: Request) -> dict[str, Any]:
         "spreadsheet_id": settings_row.get("spreadsheet_id") or "",
         "recent": db.list_publishing_sync_log(limit=20),
     }
+
+
+@app.post("/api/publishing-plan/sync-conflicts/{conflict_id}/resolve")
+def resolve_publishing_sheet_conflict(
+    request: Request,
+    conflict_id: str,
+    body: PublishingSheetConflictResolveIn,
+) -> dict[str, Any]:
+    actor = auth.require_super_admin(request)
+    conflict = next(
+        (
+            item
+            for item in db.list_publishing_sheet_conflicts()
+            if item["id"] == conflict_id
+        ),
+        None,
+    )
+    if not conflict:
+        raise HTTPException(404, "Publishing Plan sync conflict not found.")
+    if body.choice == "dashboard":
+        result = _write_plan_fields_to_sheet(
+            str(actor["id"]),
+            str(conflict["brand_name"]),
+            {str(conflict["field_name"]): str(conflict["sheet_value"])},
+            {str(conflict["field_name"]): str(conflict["dashboard_value"])},
+        )
+        if result.get("conflicts"):
+            db.save_publishing_sheet_conflicts(
+                str(conflict["brand_name"]),
+                result["conflicts"],
+            )
+            raise HTTPException(
+                409,
+                "The sheet changed again. Both values are preserved; review the refreshed conflict.",
+            )
+    try:
+        resolved = db.resolve_publishing_sheet_conflict(
+            conflict_id,
+            choice=body.choice,
+            actor_user_id=str(actor["id"]),
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not resolved:
+        raise HTTPException(404, "Publishing Plan sync conflict not found.")
+    return resolved
 
 
 @app.get("/api/publishing-plan/brands/{brand_name}/due-date-history")
@@ -4413,6 +4772,48 @@ def import_google_sheet(request: Request) -> dict[str, Any]:
             message=str(exc), actor_user_id=str(actor["id"]),
         )
         raise HTTPException(422, str(exc)) from exc
+
+    editable_plan_fields = (
+        "graphics_checked_by",
+        "sale_status",
+        "graphics_till_date_iso",
+        "planning_till_date_iso",
+        "status",
+        "planning_due_date_iso",
+        "planning_date_request",
+        "planning_request_status",
+        "graphics_due_date_iso",
+        "graphics_request_status",
+        "social_scheduling_due_date_iso",
+        "social_scheduling_issue",
+    )
+    manual_rows_by_key = {
+        _plan_brand_key(row.get("brand_name")): row
+        for row in db.list_master_plan_manual_rows()
+        if not row.get("_deleted")
+    }
+    plan_conflicts = 0
+    for sheet_row in parsed["brands"]:
+        dashboard_row = manual_rows_by_key.get(
+            _plan_brand_key(sheet_row.get("brand_name"))
+        )
+        if not dashboard_row:
+            continue
+        row_conflicts = [
+            {
+                "field_name": field,
+                "sheet_value": str(sheet_row.get(field) or ""),
+                "dashboard_value": str(dashboard_row.get(field) or ""),
+            }
+            for field in editable_plan_fields
+            if field in dashboard_row
+            and str(sheet_row.get(field) or "") != str(dashboard_row.get(field) or "")
+        ]
+        if row_conflicts:
+            plan_conflicts += db.save_publishing_sheet_conflicts(
+                str(sheet_row["brand_name"]),
+                row_conflicts,
+            )
 
     master_plan_rows_synced = db.sync_master_plan_rows(
         parsed["brands"],
@@ -4500,7 +4901,7 @@ def import_google_sheet(request: Request) -> dict[str, Any]:
 
     db.record_google_sheet_sync()
     conflicts = (
-        counts["conflicting_tasks"] + counts["conflicting_events"]
+        counts["conflicting_tasks"] + counts["conflicting_events"] + plan_conflicts
     )
     sync_status = "success" if not (unmatched_brands or missing_departments or conflicts) else "partial"
     db.record_publishing_sync(
@@ -4522,6 +4923,7 @@ def import_google_sheet(request: Request) -> dict[str, Any]:
         "posting_plans_created": posting_plan_counts["created"],
         "posting_plans_updated": posting_plan_counts["updated"],
         "master_plan_rows_synced": master_plan_rows_synced,
+        "plan_conflicts": plan_conflicts,
         "unmatched_brands": sorted(unmatched_brands),
         "missing_departments": sorted(missing_departments),
         "skipped_event_notes": len(parsed["skipped_event_notes"]),

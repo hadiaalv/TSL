@@ -108,7 +108,7 @@ You  →  Web CoS UI  →  FastAPI  →  Gemini (tools)  →  SQLite OS
                          Gmail / Calendar (signals in)
 ```
 
-Docs: `docs/SYSTEM.md`, `docs/EXPANSION.md`, `docs/DEPLOY.md` (VPS), `docs/DEPLOY_CPANEL.md` (Hostlico), `docs/DEPLOY_RENDER.md` (Render), and `docs/DEPLOY_PYTHONANYWHERE.md` (free plan, with limits).
+Docs: [Project Manual](docs/PROJECT_MANUAL.md) ([Word version](docs/PROJECT_MANUAL.docx)), `docs/SYSTEM.md`, `docs/EXPANSION.md`, `docs/DEPLOY.md` (VPS), `docs/DEPLOY_CPANEL.md` (Hostlico), `docs/DEPLOY_RENDER.md` (Render), and `docs/DEPLOY_PYTHONANYWHERE.md` (free plan, with limits).
 
 ## Security note
 

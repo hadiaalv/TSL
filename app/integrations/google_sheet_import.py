@@ -44,6 +44,20 @@ _TASK_COLUMNS = (
 _ZONED_EVENT_DATETIME = re.compile(
     r"\b20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})\b"
 )
+_MASTER_PLAN_EDIT_HEADERS = {
+    "graphics_checked_by": "Graphics Checked By",
+    "sale_status": "12.12 Sale Status",
+    "graphics_till_date_iso": "Graphics Till Date",
+    "planning_till_date_iso": "Planning Till Date",
+    "status": "Status",
+    "planning_due_date_iso": "Due Date For Planning",
+    "planning_date_request": "Planning Date Request",
+    "planning_request_status": "Planning Request Status",
+    "graphics_due_date_iso": "Due Date For Graphics",
+    "graphics_request_status": "Graphics Request Status",
+    "social_scheduling_due_date_iso": "Due Date for Social Media Scheduling",
+    "social_scheduling_issue": "Delay in Scheduling Issue",
+}
 
 
 def download_public_spreadsheet(spreadsheet_id: str) -> bytes:
@@ -90,7 +104,10 @@ def _spreadsheet_date(value: object) -> Optional[str]:
             try:
                 return date.fromisoformat(text).isoformat()
             except ValueError:
-                for pattern in ("%d %B %Y", "%d %b %Y"):
+                for pattern in (
+                    "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y",
+                    "%m/%d/%Y", "%m/%d/%y",
+                ):
                     try:
                         return datetime.strptime(text, pattern).date().isoformat()
                     except ValueError:
@@ -114,7 +131,127 @@ def _spreadsheet_date(value: object) -> Optional[str]:
                         ),
                     ).isoformat()
                 return None
-    return None
+
+
+def update_master_plan_sheet_fields(
+    *,
+    credentials: object,
+    spreadsheet_id: str,
+    brand_name: str,
+    expected_row: dict[str, object],
+    updates: dict[str, str],
+) -> dict[str, object]:
+    """Write non-conflicting dashboard values and return same-field conflicts."""
+    if not updates:
+        return {"row_created": False, "conflicts": [], "updated_fields": 0}
+
+    from googleapiclient.discovery import build
+
+    service = build("sheets", "v4", credentials=credentials, cache_discovery=False)
+    sheet_range = f"'{_MASTER_PLAN_TAB}'!A1:AZ5000"
+    response = (
+        service.spreadsheets()
+        .values()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            range=sheet_range,
+            valueRenderOption="FORMATTED_VALUE",
+        )
+        .execute(num_retries=3)
+    )
+    rows = response.get("values") or []
+    if not rows:
+        raise ValueError(f'The "{_MASTER_PLAN_TAB}" tab is empty.')
+    headers = {
+        _normalized_header(value): index
+        for index, value in enumerate(rows[0])
+        if value is not None
+    }
+    brand_index = headers.get("brands")
+    if brand_index is None:
+        raise ValueError(f'The "{_MASTER_PLAN_TAB}" tab has no Brands column.')
+    row_index = next(
+        (
+            index
+            for index, row in enumerate(rows[1:], start=2)
+            if normalize_brand_name(
+                row[brand_index] if brand_index < len(row) else ""
+            ) == normalize_brand_name(brand_name)
+        ),
+        None,
+    )
+    mapped_fields = {
+        field: headers.get(_normalized_header(header))
+        for field, header in _MASTER_PLAN_EDIT_HEADERS.items()
+    }
+    missing = [
+        _MASTER_PLAN_EDIT_HEADERS[field]
+        for field in updates
+        if field not in mapped_fields or mapped_fields[field] is None
+    ]
+    if missing:
+        raise ValueError("The sheet is missing editable columns: " + ", ".join(missing))
+
+    if row_index is None:
+        columns = [brand_index, *(mapped_fields[field] for field in updates)]
+        new_row = [""] * (max(columns) + 1)
+        new_row[brand_index] = brand_name
+        for field, value in updates.items():
+            column = mapped_fields[field]
+            if column is not None:
+                new_row[column] = value
+        service.spreadsheets().values().append(
+            spreadsheetId=spreadsheet_id,
+            range=f"'{_MASTER_PLAN_TAB}'!A:AZ",
+            valueInputOption="USER_ENTERED",
+            insertDataOption="INSERT_ROWS",
+            body={"values": [new_row]},
+        ).execute(num_retries=3)
+        return {"row_created": True, "conflicts": [], "updated_fields": len(updates)}
+
+    sheet_row = rows[row_index - 1]
+    writes = []
+    conflicts: list[dict[str, str]] = []
+    for field, proposed_value in updates.items():
+        column = mapped_fields[field]
+        if column is None:
+            continue
+        current_value = sheet_row[column] if column < len(sheet_row) else ""
+        if field.endswith("_iso"):
+            sheet_value = _spreadsheet_date(current_value) or ""
+            expected_value = _spreadsheet_date(expected_row.get(field)) or ""
+        else:
+            sheet_value = _spreadsheet_text(current_value)
+            expected_value = _spreadsheet_text(expected_row.get(field))
+        proposed = str(proposed_value or "")
+        if sheet_value != expected_value and sheet_value != proposed:
+            conflicts.append({
+                "field_name": field,
+                "sheet_value": sheet_value,
+                "dashboard_value": proposed,
+            })
+            continue
+        if sheet_value == proposed:
+            continue
+        column_letter = ""
+        column_number = column + 1
+        while column_number:
+            column_number, remainder = divmod(column_number - 1, 26)
+            column_letter = chr(65 + remainder) + column_letter
+        writes.append({
+            "range": f"'{_MASTER_PLAN_TAB}'!{column_letter}{row_index}",
+            "values": [[proposed]],
+        })
+    if writes:
+        service.spreadsheets().values().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={"valueInputOption": "USER_ENTERED", "data": writes},
+        ).execute(num_retries=3)
+    return {
+        "row_created": False,
+        "conflicts": conflicts,
+        "updated_fields": len(writes),
+    }
 
 
 def _spreadsheet_text(value: object) -> str:

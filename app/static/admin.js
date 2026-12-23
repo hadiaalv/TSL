@@ -1,11 +1,12 @@
 async function api(path, opts = {}) {
-  const method = String(opts.method || "GET").toUpperCase();
+  const { silent = false, ...requestOptions } = opts;
+  const method = String(requestOptions.method || "GET").toUpperCase();
   const res = await fetch(path, {
-    ...opts,
+    ...requestOptions,
     headers: {
       "Content-Type": "application/json",
       "ngrok-skip-browser-warning": "true",
-      ...(opts.headers || {}),
+      ...(requestOptions.headers || {}),
     },
     credentials: "same-origin",
   });
@@ -15,7 +16,7 @@ async function api(path, opts = {}) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || res.statusText);
-  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+  if (!silent && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
     showAdminToast("Action completed successfully");
   }
   return data;
@@ -23,7 +24,7 @@ async function api(path, opts = {}) {
 
 const $ = (sel) => document.querySelector(sel);
 let adminToastTimer = null;
-function showAdminToast(message) {
+function showAdminToast(message, type = "success") {
   let toast = $("#action-feedback");
   if (!toast) {
     toast = document.createElement("div");
@@ -33,11 +34,190 @@ function showAdminToast(message) {
     toast.setAttribute("aria-live", "polite");
     document.body.append(toast);
   }
-  toast.className = "action-feedback is-success is-visible";
-  toast.textContent = `✓ ${message}`;
+  toast.className = `action-feedback ${type === "error" ? "is-error" : "is-success"} is-visible`;
+  toast.textContent = `${type === "error" ? "!" : "✓"} ${message}`;
   window.clearTimeout(adminToastTimer);
   adminToastTimer = window.setTimeout(() => toast.classList.remove("is-visible"), 3200);
 }
+
+let adminNotificationSeen = null;
+let adminNotificationTimer = null;
+const adminNotificationToastQueue = [];
+const activeAdminNotificationToastIds = new Set();
+
+function showAdminNotificationToast(item) {
+  const root = $("#admin-notification-toasts");
+  if (!root || root.querySelector(`[data-notification-id="${CSS.escape(item.id)}"]`)) return;
+  const now = Date.now();
+  let claims = {};
+  try {
+    claims = JSON.parse(localStorage.getItem("tsl.notification-toast-claims") || "{}");
+    claims = Object.fromEntries(Object.entries(claims).filter(([, expires]) => expires > now));
+    if (claims[item.id]) return;
+    claims[item.id] = now + 24 * 60 * 60 * 1000;
+    localStorage.setItem("tsl.notification-toast-claims", JSON.stringify(claims));
+  } catch {
+    // Keep the notification visible for this page session if browser storage is unavailable.
+  }
+  const toast = document.createElement("article");
+  toast.className = "reminder-toast";
+  toast.dataset.notificationId = item.id;
+  toast.dataset.priority = item.title.startsWith("Task overdue") ? "high" : "normal";
+  toast.innerHTML = `<div class="reminder-toast-copy">
+      <strong>${escapeHtml(item.title)}</strong>
+      <p>${escapeHtml(item.body || "You have a new workspace notification.")}</p>
+      ${item.actor_name || item.task_title ? `<small>${item.actor_name ? `From ${escapeHtml(item.actor_name)}` : ""}${item.actor_name && item.task_title ? " · " : ""}${item.task_title ? `Task: ${escapeHtml(item.task_title)}` : ""}</small>` : ""}
+      <time>${escapeHtml(fmtWhen(item.created_at))}</time>
+    </div>
+    <div class="reminder-toast-actions">
+      <button type="button" data-open-notification>Open</button>
+      <button type="button" data-dismiss-notification aria-label="Dismiss notification banner">Dismiss</button>
+    </div>`;
+  root.append(toast);
+  activeAdminNotificationToastIds.add(item.id);
+  let removed = false;
+  const removeToast = () => {
+    if (removed) return;
+    removed = true;
+    window.clearTimeout(timeout);
+    toast.remove();
+    activeAdminNotificationToastIds.delete(item.id);
+    drainAdminNotificationToasts();
+  };
+  const timeout = window.setTimeout(removeToast, 12_000);
+  toast.querySelector("[data-dismiss-notification]").addEventListener("click", () => {
+    removeToast();
+  });
+  toast.querySelector("[data-open-notification]").addEventListener("click", async () => {
+    try {
+      await api(`/api/notifications/${encodeURIComponent(item.id)}/read`, {
+        method: "POST",
+        body: "{}",
+        silent: true,
+      });
+      if (item.target_url) {
+        const target = new URL(item.target_url, window.location.origin);
+        if (target.origin === window.location.origin) window.location.assign(target.href);
+      }
+      await refreshAdminNotifications();
+    } catch (error) {
+      showAdminToast(`Could not open notification: ${error.message}`, "error");
+    } finally {
+      removeToast();
+    }
+  });
+  return true;
+}
+
+function queueAdminNotificationToasts(items) {
+  let queued = false;
+  for (const item of items) {
+    if (
+      activeAdminNotificationToastIds.has(item.id)
+      || adminNotificationToastQueue.some((queued) => queued.id === item.id)
+    ) continue;
+    adminNotificationToastQueue.push(item);
+    queued = true;
+  }
+  return drainAdminNotificationToasts() || queued;
+}
+
+function drainAdminNotificationToasts() {
+  let shown = false;
+  while (activeAdminNotificationToastIds.size < 3 && adminNotificationToastQueue.length) {
+    const item = adminNotificationToastQueue.shift();
+    if (showAdminNotificationToast(item)) shown = true;
+  }
+  return shown;
+}
+
+async function refreshAdminNotifications() {
+  const data = await api("/api/notifications?limit=30", { silent: true });
+  const items = data.items || [];
+  const unreadIds = new Set(items.filter((item) => !item.read_at).map((item) => item.id));
+  for (let index = adminNotificationToastQueue.length - 1; index >= 0; index -= 1) {
+    if (!unreadIds.has(adminNotificationToastQueue[index].id)) adminNotificationToastQueue.splice(index, 1);
+  }
+  const toastRoot = $("#admin-notification-toasts");
+  Array.from(toastRoot?.querySelectorAll(".reminder-toast") || []).forEach((toast) => {
+    if (!unreadIds.has(toast.dataset.notificationId)) {
+      toast.querySelector("[data-dismiss-notification]")?.click();
+    }
+  });
+  const badge = $("#admin-notification-badge");
+  const unreadCount = Number(data.unread_count || 0);
+  if (badge) {
+    badge.textContent = String(unreadCount);
+    badge.classList.toggle("hidden", unreadCount < 1);
+  }
+  $("#admin-notification-status").textContent = unreadCount
+    ? `${unreadCount} unread · updates for your account`
+    : "You’re all caught up";
+  const list = $("#admin-notification-list");
+  if (list) {
+    list.innerHTML = items.length
+      ? items.slice(0, 15).map((item) => `<button type="button" class="admin-notification-item ${item.read_at ? "" : "unread"}"
+          data-notification-id="${escapeHtml(item.id)}" data-target-url="${escapeHtml(item.target_url || "")}">
+          <strong>${escapeHtml(item.title)}</strong>
+          ${item.body ? `<p>${escapeHtml(item.body)}</p>` : ""}
+          <time>${escapeHtml(fmtWhen(item.created_at))}</time>
+        </button>`).join("")
+      : `<p class="admin-notification-empty">No notifications yet.</p>`;
+    list.querySelectorAll("[data-notification-id]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const targetUrl = button.dataset.targetUrl;
+        try {
+          await api(`/api/notifications/${encodeURIComponent(button.dataset.notificationId)}/read`, {
+            method: "POST",
+            body: "{}",
+            silent: true,
+          });
+          if (targetUrl) {
+            const target = new URL(targetUrl, window.location.origin);
+            if (target.origin === window.location.origin) window.location.assign(target.href);
+          }
+          await refreshAdminNotifications();
+        } catch (error) {
+          $("#admin-notification-status").textContent = `Could not open notification: ${error.message}`;
+        }
+      });
+    });
+  }
+  const newItems = adminNotificationSeen
+    ? items.filter((item) => !adminNotificationSeen.has(item.id) && !item.read_at)
+    : items.filter((item) => !item.read_at);
+  queueAdminNotificationToasts(newItems);
+  adminNotificationSeen = new Set(items.map((item) => item.id));
+}
+
+function startAdminNotificationPolling() {
+  if (adminNotificationTimer) return;
+  const poll = () => refreshAdminNotifications().catch((error) => {
+    const status = $("#admin-notification-status");
+    if (status) status.textContent = "Connection interrupted · retrying automatically";
+    console.warn("Admin notification refresh failed:", error.message);
+  });
+  poll();
+  adminNotificationTimer = window.setInterval(poll, 10_000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") poll();
+  });
+}
+
+$("#admin-notification-toggle")?.addEventListener("click", () => {
+  const button = $("#admin-notification-toggle");
+  const panel = $("#admin-notification-panel");
+  const open = panel.classList.toggle("hidden") === false;
+  button.setAttribute("aria-expanded", String(open));
+});
+$("#admin-notification-read-all")?.addEventListener("click", async () => {
+  try {
+    await api("/api/notifications/read-all", { method: "POST", body: "{}", silent: true });
+    await refreshAdminNotifications();
+  } catch (error) {
+    $("#admin-notification-status").textContent = `Could not mark notifications read: ${error.message}`;
+  }
+});
 
 const TITLES = {
   overview: ["Control room", "Overview"],
@@ -166,19 +346,22 @@ function renderUsers(users) {
       return `<div class="user-row" data-id="${escapeHtml(u.id)}">
         <div class="user-ident">
           <div class="row-title">${escapeHtml(u.username)}</div>
-          <input data-field="display_name" maxlength="120" value="${escapeHtml(u.display_name || "")}" aria-label="Display name" />
+          <label class="user-control"><span>Display name</span><input data-field="display_name" maxlength="120" value="${escapeHtml(u.display_name || "")}" aria-label="Display name" /></label>
         </div>
-        <select data-field="role">
+        <label class="user-control"><span>Role</span><select data-field="role">
           ${["operator", "admin", "super_admin"]
-            .map((r) => `<option value="${r}" ${u.role === r ? "selected" : ""}>${r}</option>`)
+            .map((r) => {
+              const label = { operator: "Operator", admin: "Admin", super_admin: "Super admin" }[r];
+              return `<option value="${r}" ${u.role === r ? "selected" : ""}>${label}</option>`;
+            })
             .join("")}
-        </select>
-        <select data-field="status">
-          <option value="active" ${u.status === "active" ? "selected" : ""}>active</option>
-          <option value="disabled" ${u.status === "disabled" ? "selected" : ""}>deactivated</option>
-        </select>
-        <input data-field="password" type="password" minlength="8" autocomplete="new-password" placeholder="New password (optional)" aria-label="Set a new password" />
-        <div><span class="badge ${statusCls}">${escapeHtml(u.status)}</span>${google}</div>
+        </select></label>
+        <label class="user-control"><span>Account</span><select data-field="status">
+          <option value="active" ${u.status === "active" ? "selected" : ""}>Active</option>
+          <option value="disabled" ${u.status === "disabled" ? "selected" : ""}>Deactivated</option>
+        </select></label>
+        <label class="user-control user-password"><span>Reset password</span><input data-field="password" type="password" minlength="8" autocomplete="new-password" placeholder="Leave blank to keep" aria-label="Set a new password" /></label>
+        <div class="user-status"><span class="badge ${statusCls}">${u.status === "active" ? "Active" : "Deactivated"}</span>${google}</div>
         <div class="user-actions">
           <button type="button" class="ghost save-btn" data-save>Save</button>
           ${
@@ -206,7 +389,7 @@ function renderUsers(users) {
         });
         await refresh();
       } catch (e) {
-        alert(e.message);
+        showAdminToast(e.message, "error");
       }
     });
   });
@@ -228,10 +411,10 @@ function renderUsers(users) {
         const result = await api(`/api/admin/users/${encodeURIComponent(id)}`, {
           method: "DELETE",
         });
-        if (result.warning) alert(result.warning);
+        if (result.warning) showAdminToast(result.warning, "error");
         await refresh();
       } catch (e) {
-        alert(e.message);
+        showAdminToast(e.message, "error");
         btn.disabled = false;
         btn.textContent = "Delete";
       }
@@ -479,6 +662,7 @@ $("#admin-logout").addEventListener("click", async () => {
   currentAdminUserId = me.user.id;
   $("#admin-user").textContent = `${me.user.display_name || me.user.username} · ${me.user.role}`;
   await refresh();
+  startAdminNotificationPolling();
   const hash = (location.hash || "#overview").replace("#", "");
   setView(TITLES[hash] ? hash : "overview");
   if (hash === "settings") await loadTaskReminderSettings();

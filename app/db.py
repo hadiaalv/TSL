@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
+from zoneinfo import ZoneInfo
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -182,7 +183,6 @@ def connect() -> Iterator[sqlite3.Connection]:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA temp_store = MEMORY")
     try:
@@ -206,6 +206,10 @@ def compact_database() -> dict[str, int]:
 
 def init_db() -> None:
     _backup_before_workspace_migration()
+    with connect() as conn:
+        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        if str(journal_mode).casefold() != "wal":
+            conn.execute("PRAGMA journal_mode = WAL")
     with connect() as conn:
         conn.executescript(
             """
@@ -525,6 +529,7 @@ def _migrate_requested_workflows(conn: sqlite3.Connection) -> None:
             source_key TEXT NOT NULL UNIQUE,
             title TEXT NOT NULL,
             event_date TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'Observance',
             description TEXT NOT NULL DEFAULT '',
             source_url TEXT NOT NULL DEFAULT '',
             source_name TEXT NOT NULL DEFAULT '',
@@ -557,6 +562,12 @@ def _migrate_requested_workflows(conn: sqlite3.Connection) -> None:
             event_id TEXT NOT NULL REFERENCES workspace_events(id) ON DELETE CASCADE,
             PRIMARY KEY (day_id, event_id)
         );
+        CREATE TABLE IF NOT EXISTS brand_manual_tabs (
+            brand_key TEXT PRIMARY KEY,
+            brand_name TEXT NOT NULL,
+            tab_id TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS brand_manual_cache (
             cache_id INTEGER PRIMARY KEY CHECK (cache_id = 1),
             document_id TEXT NOT NULL,
@@ -569,6 +580,16 @@ def _migrate_requested_workflows(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    international_day_cols = {
+        row[1] for row in conn.execute(
+            "PRAGMA table_info(international_days)"
+        ).fetchall()
+    }
+    if "category" not in international_day_cols:
+        conn.execute(
+            "ALTER TABLE international_days ADD COLUMN "
+            "category TEXT NOT NULL DEFAULT 'Observance'"
+        )
     due_request_cols = {
         row[1] for row in conn.execute(
             "PRAGMA table_info(publishing_due_date_requests)"
@@ -580,11 +601,21 @@ def _migrate_requested_workflows(conn: sqlite3.Connection) -> None:
                 f"ALTER TABLE publishing_due_date_requests ADD COLUMN "
                 f"{column} TEXT NOT NULL DEFAULT ''"
             )
+    if "assigned_approver_user_id" not in due_request_cols:
+        conn.execute(
+            "ALTER TABLE publishing_due_date_requests ADD COLUMN "
+            "assigned_approver_user_id TEXT REFERENCES users(id) ON DELETE SET NULL"
+        )
     verbal_request_cols = {
         row[1] for row in conn.execute(
             "PRAGMA table_info(verbal_task_requests)"
         ).fetchall()
     }
+    if "assigned_approver_user_id" not in verbal_request_cols:
+        conn.execute(
+            "ALTER TABLE verbal_task_requests ADD COLUMN "
+            "assigned_approver_user_id TEXT REFERENCES users(id) ON DELETE SET NULL"
+        )
     for column in ("requested_by_name", "intended_assignee_name"):
         if column not in verbal_request_cols:
             conn.execute(
@@ -1050,6 +1081,26 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_brand_sops_business ON brand_sops(business_id)"
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS brand_sop_checklist_items (
+            id TEXT PRIMARY KEY,
+            sop_id TEXT NOT NULL REFERENCES brand_sops(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            completed INTEGER NOT NULL DEFAULT 0,
+            completed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            completed_at TEXT,
+            created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_brand_sop_checklist_items "
+        "ON brand_sop_checklist_items(sop_id, position, created_at)"
+    )
 
     conn.execute(
         """
@@ -1233,6 +1284,25 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_publishing_sync_log_created
             ON publishing_sync_log(created_at DESC);
+        CREATE TABLE IF NOT EXISTS publishing_sheet_conflicts (
+            id TEXT PRIMARY KEY,
+            brand_key TEXT NOT NULL,
+            brand_name TEXT NOT NULL,
+            field_name TEXT NOT NULL,
+            sheet_value TEXT NOT NULL DEFAULT '',
+            dashboard_value TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'resolved')),
+            resolution TEXT NOT NULL DEFAULT '',
+            detected_at TEXT NOT NULL,
+            resolved_at TEXT,
+            resolved_by TEXT REFERENCES users(id) ON DELETE SET NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_publishing_sheet_conflict_pending
+            ON publishing_sheet_conflicts(brand_key, field_name)
+            WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS idx_publishing_sheet_conflict_status
+            ON publishing_sheet_conflicts(status, detected_at DESC);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_google_sheet_task_source
             ON tasks(source_ref)
             WHERE source = 'google_sheet' AND source_ref != '';
@@ -2032,10 +2102,45 @@ def delete_brand_link(business_id: str, link_id: str) -> bool:
 def list_brand_sops(business_id: str) -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute(
-            "SELECT * FROM brand_sops WHERE business_id = ? ORDER BY created_at, id",
+            """
+            SELECT s.*,
+                   i.id AS checklist_item_id, i.title AS checklist_item_title,
+                   i.position AS checklist_item_position,
+                   i.completed AS checklist_item_completed,
+                   i.completed_by AS checklist_item_completed_by,
+                   i.completed_at AS checklist_item_completed_at,
+                   COALESCE(NULLIF(u.display_name, ''), u.username, '') AS checklist_completed_by_name
+            FROM brand_sops s
+            LEFT JOIN brand_sop_checklist_items i ON i.sop_id = s.id
+            LEFT JOIN users u ON u.id = i.completed_by
+            WHERE s.business_id = ?
+            ORDER BY s.created_at, s.id, i.position, i.created_at, i.id
+            """,
             (business_id,),
         ).fetchall()
-    return [dict(r) for r in rows]
+    sops: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        item = dict(row)
+        sop_id = str(item["id"])
+        if sop_id not in sops:
+            sops[sop_id] = {
+                key: value
+                for key, value in item.items()
+                if not key.startswith("checklist_item_")
+                and key != "checklist_completed_by_name"
+            }
+            sops[sop_id]["checklist"] = []
+        if item["checklist_item_id"]:
+            sops[sop_id]["checklist"].append({
+                "id": item["checklist_item_id"],
+                "title": item["checklist_item_title"],
+                "position": item["checklist_item_position"],
+                "completed": bool(item["checklist_item_completed"]),
+                "completed_by": item["checklist_item_completed_by"],
+                "completed_at": item["checklist_item_completed_at"],
+                "completed_by_name": item["checklist_completed_by_name"],
+            })
+    return list(sops.values())
 
 
 def get_brand_sop(business_id: str, sop_id: str) -> Optional[dict[str, Any]]:
@@ -2088,6 +2193,155 @@ def delete_brand_sop(business_id: str, sop_id: str) -> bool:
             "DELETE FROM brand_sops WHERE id = ? AND business_id = ?", (sop_id, business_id)
         )
     return cur.rowcount > 0
+
+
+def add_brand_sop_checklist_item(
+    business_id: str,
+    sop_id: str,
+    title: str,
+    *,
+    created_by: str,
+) -> Optional[dict[str, Any]]:
+    now = _now()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        sop = conn.execute(
+            "SELECT 1 FROM brand_sops WHERE id = ? AND business_id = ?",
+            (sop_id, business_id),
+        ).fetchone()
+        if not sop:
+            return None
+        duplicate = conn.execute(
+            """
+            SELECT id FROM brand_sop_checklist_items
+            WHERE sop_id = ? AND title = ? COLLATE NOCASE
+            ORDER BY position, created_at, id
+            LIMIT 1
+            """,
+            (sop_id, title),
+        ).fetchone()
+        if duplicate:
+            item_id = str(duplicate["id"])
+        else:
+            item_id = _uid()
+            position = conn.execute(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM brand_sop_checklist_items WHERE sop_id = ?",
+                (sop_id,),
+            ).fetchone()[0]
+            conn.execute(
+                """
+                INSERT INTO brand_sop_checklist_items
+                    (id, sop_id, title, position, created_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (item_id, sop_id, title, position, created_by, now, now),
+            )
+    return get_brand_sop_checklist_item(business_id, sop_id, item_id)
+
+
+def get_brand_sop_checklist_item(
+    business_id: str,
+    sop_id: str,
+    item_id: str,
+) -> Optional[dict[str, Any]]:
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT i.*,
+                   COALESCE(NULLIF(u.display_name, ''), u.username, '') AS completed_by_name
+            FROM brand_sop_checklist_items i
+            JOIN brand_sops s ON s.id = i.sop_id
+            LEFT JOIN users u ON u.id = i.completed_by
+            WHERE s.business_id = ? AND i.sop_id = ? AND i.id = ?
+            """,
+            (business_id, sop_id, item_id),
+        ).fetchone()
+    result = row_to_dict(row)
+    if result:
+        result["completed"] = bool(result["completed"])
+    return result
+
+
+def update_brand_sop_checklist_item(
+    business_id: str,
+    sop_id: str,
+    item_id: str,
+    *,
+    title: Optional[str] = None,
+    completed: Optional[bool] = None,
+    position: Optional[int] = None,
+    actor_user_id: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    updates: dict[str, Any] = {"updated_at": _now()}
+    if title is not None:
+        updates["title"] = title
+    if completed is not None:
+        updates.update(
+            completed=int(completed),
+            completed_by=actor_user_id if completed else None,
+            completed_at=_now() if completed else None,
+        )
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if position is not None:
+            rows = conn.execute(
+                """
+                SELECT i.id FROM brand_sop_checklist_items i
+                JOIN brand_sops s ON s.id = i.sop_id
+                WHERE s.business_id = ? AND i.sop_id = ?
+                ORDER BY i.position, i.created_at, i.id
+                """,
+                (business_id, sop_id),
+            ).fetchall()
+            ordered_ids = [str(row["id"]) for row in rows]
+            if item_id not in ordered_ids:
+                return None
+            current_position = ordered_ids.index(item_id)
+            target_position = max(0, min(position, len(ordered_ids) - 1))
+            if current_position != target_position:
+                ordered_ids.insert(target_position, ordered_ids.pop(current_position))
+                conn.executemany(
+                    """
+                    UPDATE brand_sop_checklist_items
+                    SET position = ?, updated_at = ?
+                    WHERE id = ? AND sop_id = ?
+                    """,
+                    [
+                        (index, updates["updated_at"], ordered_id, sop_id)
+                        for index, ordered_id in enumerate(ordered_ids)
+                    ],
+                )
+        columns = ", ".join(f"{key} = ?" for key in updates)
+        conn.execute(
+            f"""
+            UPDATE brand_sop_checklist_items SET {columns}
+            WHERE id = ? AND sop_id = ? AND EXISTS (
+                SELECT 1 FROM brand_sops s
+                WHERE s.id = brand_sop_checklist_items.sop_id AND s.business_id = ?
+            )
+            """,
+            (*updates.values(), item_id, sop_id, business_id),
+        )
+    return get_brand_sop_checklist_item(business_id, sop_id, item_id)
+
+
+def delete_brand_sop_checklist_item(
+    business_id: str,
+    sop_id: str,
+    item_id: str,
+) -> bool:
+    with connect() as conn:
+        cursor = conn.execute(
+            """
+            DELETE FROM brand_sop_checklist_items
+            WHERE id = ? AND sop_id = ? AND EXISTS (
+                SELECT 1 FROM brand_sops s
+                WHERE s.id = brand_sop_checklist_items.sop_id AND s.business_id = ?
+            )
+            """,
+            (item_id, sop_id, business_id),
+        )
+    return cursor.rowcount > 0
 
 
 def update_business(business_id: str, **fields: Any) -> Optional[dict[str, Any]]:
@@ -2215,29 +2469,60 @@ def upsert_international_day_sources(items: list[dict[str, str]]) -> dict[str, i
     with connect() as conn:
         for item in items:
             existing = conn.execute(
-                "SELECT id FROM international_days WHERE source_key = ?",
+                "SELECT id, source_key, is_manual FROM international_days WHERE source_key = ?",
                 (item["source_key"],),
             ).fetchone()
-            conn.execute(
-                """
-                INSERT INTO international_days
-                    (id, source_key, title, event_date, description, source_url,
-                     source_name, is_manual, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-                ON CONFLICT(source_key) DO UPDATE SET
-                    title = excluded.title,
-                    event_date = excluded.event_date,
-                    description = excluded.description,
-                    source_url = excluded.source_url,
-                    source_name = excluded.source_name,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    _uid(), item["source_key"], item["title"], item["event_date"],
-                    item.get("description", ""), item.get("source_url", ""),
-                    item.get("source_name", "United Nations"), now, now,
-                ),
-            )
+            if not existing:
+                existing = conn.execute(
+                    """
+                    SELECT id, source_key, is_manual
+                    FROM international_days
+                    WHERE event_date = ? AND lower(trim(title)) = lower(trim(?))
+                    ORDER BY is_manual DESC
+                    LIMIT 1
+                    """,
+                    (item["event_date"], item["title"]),
+                ).fetchone()
+            if existing and existing["is_manual"]:
+                continue
+            if existing and existing["source_key"] != item["source_key"]:
+                conn.execute(
+                    """
+                    UPDATE international_days
+                    SET title = ?, event_date = ?, category = ?, description = ?,
+                        source_url = ?, source_name = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        item["title"], item["event_date"],
+                        item.get("category", "Observance"),
+                        item.get("description", ""), item.get("source_url", ""),
+                        item.get("source_name", "United Nations"), now, existing["id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO international_days
+                        (id, source_key, title, event_date, category, description, source_url,
+                         source_name, is_manual, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    ON CONFLICT(source_key) DO UPDATE SET
+                        title = excluded.title,
+                        event_date = excluded.event_date,
+                        category = excluded.category,
+                        description = excluded.description,
+                        source_url = excluded.source_url,
+                        source_name = excluded.source_name,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        _uid(), item["source_key"], item["title"], item["event_date"],
+                        item.get("category", "Observance"),
+                        item.get("description", ""), item.get("source_url", ""),
+                        item.get("source_name", "United Nations"), now, now,
+                    ),
+                )
             if existing:
                 updated += 1
             else:
@@ -2252,6 +2537,7 @@ def save_international_day(
     description: str,
     source_url: str,
     source_name: str,
+    category: str = "Observance",
     actor_user_id: str,
     business_ids: list[str],
     plan_brand_names: list[str],
@@ -2281,11 +2567,14 @@ def save_international_day(
             conn.execute(
                 """
                 UPDATE international_days
-                SET title = ?, event_date = ?, description = ?, source_url = ?,
+                SET title = ?, event_date = ?, category = ?, description = ?, source_url = ?,
                     source_name = ?, updated_by = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (title, event_date, description, source_url, source_name, actor_user_id, now, day_id),
+                (
+                    title, event_date, category, description, source_url,
+                    source_name, actor_user_id, now, day_id,
+                ),
             )
         else:
             duplicate = conn.execute(
@@ -2301,13 +2590,14 @@ def save_international_day(
             conn.execute(
                 """
                 INSERT INTO international_days
-                    (id, source_key, title, event_date, description, source_url,
+                    (id, source_key, title, event_date, category, description, source_url,
                      source_name, is_manual, created_by, updated_by, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                 """,
                 (
-                    day_id, f"manual:{day_id}", title, event_date, description, source_url,
-                    source_name or "Manual", actor_user_id, actor_user_id, now, now,
+                    day_id, f"manual:{day_id}", title, event_date, category,
+                    description, source_url, source_name or "Manual",
+                    actor_user_id, actor_user_id, now, now,
                 ),
             )
         for table in (
@@ -2347,7 +2637,10 @@ def delete_manual_international_day(day_id: str) -> bool:
 
 
 def process_international_day_reminders(now: Optional[datetime] = None) -> int:
-    today = (now or datetime.now(timezone.utc)).date()
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    today = current.astimezone(ZoneInfo("Asia/Karachi")).date()
     through = (today + timedelta(days=2)).isoformat()
     created = 0
     with connect() as conn:
@@ -2369,13 +2662,14 @@ def process_international_day_reminders(now: Optional[datetime] = None) -> int:
                     INSERT OR IGNORE INTO notifications
                         (id, recipient_user_id, notification_type, source_id, title, body,
                          target_url, created_at)
-                    VALUES (?, ?, 'event', ?, ?, ?, '/#calendar', ?)
+                    VALUES (?, ?, 'event', ?, ?, ?, ?, ?)
                     """,
                     (
                         _uid(), recipient["id"],
                         f"international-day:{day['id']}:{day['event_date']}:2day-reminder",
                         f"International day in {days_remaining} day(s): {day['title']}",
                         f"{day['event_date']} · Review the linked brand, campaign, publishing plan, or task.",
+                        f"/#calendar/international-days/{day['id']}",
                         _now(),
                     ),
                 )
@@ -3138,6 +3432,7 @@ def create_verbal_task_request(
     priority: str,
     notes: str,
     requested_by: str,
+    assigned_approver_user_id: Optional[str] = None,
 ) -> dict[str, Any]:
     request_id = _uid()
     now = _now()
@@ -3156,14 +3451,14 @@ def create_verbal_task_request(
                 (id, title, description, business_id, department_id,
                  verbally_assigned_by, intended_assignee_id, received_date, due_date,
                  priority, notes, requested_by, requested_by_name,
-                 intended_assignee_name, requested_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 intended_assignee_name, assigned_approver_user_id, requested_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request_id, title, description, business_id, department_id,
                 verbally_assigned_by, intended_assignee_id, received_date, due_date,
                 priority, notes, requested_by, requester["name"] if requester else "",
-                assignee["name"] if assignee else "", now,
+                assignee["name"] if assignee else "", assigned_approver_user_id, now,
             ),
         )
     return get_verbal_task_request(request_id) or {}
@@ -3177,13 +3472,15 @@ def _verbal_task_request_dict(
         SELECT r.*, b.name AS business_name, d.name AS department_name,
                COALESCE(NULLIF(r.requested_by_name, ''), requester.display_name, requester.username, 'Unknown') AS requester_name,
                COALESCE(NULLIF(r.intended_assignee_name, ''), assignee.display_name, assignee.username, 'Unknown') AS intended_assignee_name,
-               COALESCE(decider.display_name, decider.username, '') AS decided_by_name
+               COALESCE(decider.display_name, decider.username, '') AS decided_by_name,
+               COALESCE(approver.display_name, approver.username, '') AS assigned_approver_name
         FROM verbal_task_requests r
         JOIN businesses b ON b.id = r.business_id
         JOIN departments d ON d.id = r.department_id
         LEFT JOIN users requester ON requester.id = r.requested_by
         LEFT JOIN users assignee ON assignee.id = r.intended_assignee_id
         LEFT JOIN users decider ON decider.id = r.decided_by
+        LEFT JOIN users approver ON approver.id = r.assigned_approver_user_id
         WHERE r.id = ?
         """,
         (request_id,),
@@ -3216,13 +3513,15 @@ def list_verbal_task_requests(
             SELECT r.*, b.name AS business_name, d.name AS department_name,
                    COALESCE(NULLIF(r.requested_by_name, ''), requester.display_name, requester.username, 'Unknown') AS requester_name,
                    COALESCE(NULLIF(r.intended_assignee_name, ''), assignee.display_name, assignee.username, 'Unknown') AS intended_assignee_name,
-                   COALESCE(decider.display_name, decider.username, '') AS decided_by_name
+                   COALESCE(decider.display_name, decider.username, '') AS decided_by_name,
+                   COALESCE(approver.display_name, approver.username, '') AS assigned_approver_name
             FROM verbal_task_requests r
             JOIN businesses b ON b.id = r.business_id
             JOIN departments d ON d.id = r.department_id
             LEFT JOIN users requester ON requester.id = r.requested_by
             LEFT JOIN users assignee ON assignee.id = r.intended_assignee_id
             LEFT JOIN users decider ON decider.id = r.decided_by
+            LEFT JOIN users approver ON approver.id = r.assigned_approver_user_id
             {where}
             ORDER BY r.requested_at DESC, r.id DESC
             LIMIT 500
@@ -3902,6 +4201,126 @@ def list_publishing_sync_log(limit: int = 20) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def save_publishing_sheet_conflicts(
+    brand_name: str,
+    conflicts: list[dict[str, str]],
+) -> int:
+    brand_key = _plan_brand_key(brand_name)
+    now = _now()
+    saved = 0
+    with connect() as conn:
+        for conflict in conflicts:
+            conn.execute(
+                """
+                INSERT INTO publishing_sheet_conflicts
+                    (id, brand_key, brand_name, field_name, sheet_value,
+                     dashboard_value, detected_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(brand_key, field_name) WHERE status = 'pending'
+                DO UPDATE SET sheet_value = excluded.sheet_value,
+                              dashboard_value = excluded.dashboard_value,
+                              detected_at = excluded.detected_at
+                """,
+                (
+                    _uid(), brand_key, brand_name, conflict["field_name"],
+                    conflict.get("sheet_value", ""), conflict.get("dashboard_value", ""),
+                    now,
+                ),
+            )
+            saved += 1
+    return saved
+
+
+def list_publishing_sheet_conflicts(*, pending_only: bool = True) -> list[dict[str, Any]]:
+    where = "WHERE c.status = 'pending'" if pending_only else ""
+    with connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT c.*, COALESCE(u.display_name, u.username, '') AS resolved_by_name
+            FROM publishing_sheet_conflicts c
+            LEFT JOIN users u ON u.id = c.resolved_by
+            {where}
+            ORDER BY c.detected_at DESC, c.id DESC
+            LIMIT 500
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def resolve_publishing_sheet_conflict(
+    conflict_id: str,
+    *,
+    choice: str,
+    actor_user_id: str,
+) -> Optional[dict[str, Any]]:
+    if choice not in ("dashboard", "sheet"):
+        raise ValueError("Choose either the dashboard or sheet value.")
+    now = _now()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conflict = conn.execute(
+            "SELECT * FROM publishing_sheet_conflicts WHERE id = ?",
+            (conflict_id,),
+        ).fetchone()
+        if not conflict:
+            return None
+        if conflict["status"] != "pending":
+            raise ValueError("This sync conflict has already been resolved.")
+        if choice == "sheet":
+            source = conn.execute(
+                "SELECT row_json FROM master_plan_rows WHERE brand_key = ?",
+                (conflict["brand_key"],),
+            ).fetchone()
+            source_row = json.loads(source["row_json"]) if source else {
+                "brand_name": conflict["brand_name"]
+            }
+            field_name = conflict["field_name"]
+            source_row[field_name] = conflict["sheet_value"]
+            if field_name.endswith("_iso"):
+                source_row[field_name.removesuffix("_iso")] = conflict["sheet_value"]
+            conn.execute(
+                """
+                INSERT INTO master_plan_rows
+                    (brand_key, brand_name, row_json, source_spreadsheet_id, updated_at)
+                VALUES (?, ?, ?, COALESCE((SELECT spreadsheet_id
+                    FROM google_sheet_sync_settings WHERE setting_id = 1), ''), ?)
+                ON CONFLICT(brand_key) DO UPDATE SET
+                    row_json = excluded.row_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    conflict["brand_key"], conflict["brand_name"],
+                    json.dumps(source_row, ensure_ascii=False), now,
+                ),
+            )
+            manual = conn.execute(
+                "SELECT row_json FROM master_plan_manual_rows WHERE brand_key = ?",
+                (conflict["brand_key"],),
+            ).fetchone()
+            if manual:
+                manual_row = json.loads(manual["row_json"])
+                manual_row.pop(field_name, None)
+                if field_name.endswith("_iso"):
+                    manual_row.pop(field_name.removesuffix("_iso"), None)
+                conn.execute(
+                    "UPDATE master_plan_manual_rows SET row_json = ?, updated_at = ? WHERE brand_key = ?",
+                    (json.dumps(manual_row, ensure_ascii=False), now, conflict["brand_key"]),
+                )
+        conn.execute(
+            """
+            UPDATE publishing_sheet_conflicts
+            SET status = 'resolved', resolution = ?, resolved_at = ?, resolved_by = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (choice, now, actor_user_id, conflict_id),
+        )
+        row = conn.execute(
+            "SELECT * FROM publishing_sheet_conflicts WHERE id = ?",
+            (conflict_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def sync_brand_posting_plans(
     plans: list[dict[str, Any]],
     rules: str,
@@ -4161,15 +4580,50 @@ def save_brand_manual_cache(
     return get_brand_manual_cache() or {}
 
 
+def save_brand_manual_tabs(tabs: list[dict[str, str]]) -> None:
+    now = _now()
+    with connect() as conn:
+        conn.execute("DELETE FROM brand_manual_tabs")
+        for tab in tabs:
+            brand_name = str(tab.get("title") or "").strip()
+            tab_id = str(tab.get("tab_id") or "").strip()
+            if not brand_name or not tab_id:
+                continue
+            brand_key = " ".join(brand_name.casefold().split())
+            conn.execute(
+                """
+                INSERT INTO brand_manual_tabs (brand_key, brand_name, tab_id, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(brand_key) DO UPDATE SET
+                    brand_name = excluded.brand_name,
+                    tab_id = excluded.tab_id,
+                    updated_at = excluded.updated_at
+                """,
+                (brand_key, brand_name, tab_id, now),
+            )
+
+
+def get_brand_manual_tab(brand_name: str) -> Optional[dict[str, str]]:
+    brand_key = " ".join(brand_name.casefold().split())
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT brand_name, tab_id FROM brand_manual_tabs WHERE brand_key = ?",
+            (brand_key,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def _due_date_request_dict(conn: sqlite3.Connection, request_id: str) -> Optional[dict[str, Any]]:
     row = conn.execute(
         """
         SELECT r.*,
                COALESCE(NULLIF(r.requester_name_snapshot, ''), requester.display_name, requester.username, 'Unknown') AS requester_name,
-               COALESCE(NULLIF(r.approver_name_snapshot, ''), approver.display_name, approver.username, '') AS approver_name
+               COALESCE(NULLIF(r.approver_name_snapshot, ''), approver.display_name, approver.username, '') AS approver_name,
+               COALESCE(NULLIF(assigned.display_name, ''), assigned.username, '') AS assigned_approver_name
         FROM publishing_due_date_requests r
         LEFT JOIN users requester ON requester.id = r.requester_user_id
         LEFT JOIN users approver ON approver.id = r.approver_user_id
+        LEFT JOIN users assigned ON assigned.id = r.assigned_approver_user_id
         WHERE r.id = ?
         """,
         (request_id,),
@@ -4184,6 +4638,7 @@ def create_publishing_due_date_request(
     previous_date: str,
     new_date: str,
     requester_user_id: str,
+    assigned_approver_user_id: str,
     reason: str,
 ) -> dict[str, Any]:
     request_id = _uid()
@@ -4198,12 +4653,13 @@ def create_publishing_due_date_request(
                 """
                 INSERT INTO publishing_due_date_requests
                     (id, brand_key, brand_name, field_name, previous_date, new_date,
-                     requester_user_id, requester_name_snapshot, reason, requested_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     requester_user_id, assigned_approver_user_id,
+                     requester_name_snapshot, reason, requested_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     request_id, _plan_brand_key(brand_name), brand_name.strip(), field_name,
-                    previous_date, new_date, requester_user_id,
+                    previous_date, new_date, requester_user_id, assigned_approver_user_id,
                     requester["name"] if requester else "", reason.strip(), now,
                 ),
             )
@@ -4216,6 +4672,7 @@ def list_publishing_due_date_requests(
     *,
     status: Optional[str] = None,
     requester_user_id: Optional[str] = None,
+    assigned_approver_user_id: Optional[str] = None,
     requested_from: Optional[str] = None,
     requested_to: Optional[str] = None,
 ) -> list[dict[str, Any]]:
@@ -4224,6 +4681,7 @@ def list_publishing_due_date_requests(
     for field, value, operator in (
         ("status", status, "="),
         ("requester_user_id", requester_user_id, "="),
+        ("assigned_approver_user_id", assigned_approver_user_id, "="),
         ("requested_at", requested_from, ">="),
         ("requested_at", requested_to, "<="),
     ):
@@ -4236,10 +4694,12 @@ def list_publishing_due_date_requests(
             f"""
             SELECT r.*,
                    COALESCE(NULLIF(r.requester_name_snapshot, ''), requester.display_name, requester.username, 'Unknown') AS requester_name,
-                   COALESCE(NULLIF(r.approver_name_snapshot, ''), approver.display_name, approver.username, '') AS approver_name
+                   COALESCE(NULLIF(r.approver_name_snapshot, ''), approver.display_name, approver.username, '') AS approver_name,
+                   COALESCE(NULLIF(assigned.display_name, ''), assigned.username, '') AS assigned_approver_name
             FROM publishing_due_date_requests r
             LEFT JOIN users requester ON requester.id = r.requester_user_id
             LEFT JOIN users approver ON approver.id = r.approver_user_id
+            LEFT JOIN users assigned ON assigned.id = r.assigned_approver_user_id
             {where}
             ORDER BY r.requested_at DESC, r.id DESC
             LIMIT 500
@@ -4608,6 +5068,21 @@ def process_task_reminders(now: Optional[datetime] = None) -> int:
                     row["department_name"] or "",
                 ),
             )
+            notification = conn.execute(
+                """
+                SELECT id FROM notifications
+                WHERE recipient_user_id = ? AND notification_type = 'task_reminder'
+                  AND source_id = ?
+                """,
+                (row["user_id"], reminder_source_id),
+            ).fetchone()
+            if notification:
+                _queue_web_push_notification(
+                    conn,
+                    str(row["user_id"]),
+                    str(notification["id"]),
+                    now_text,
+                )
             reminder_count += 1
     return reminder_count
 
@@ -5860,9 +6335,11 @@ def list_notifications(
     with connect() as conn:
         rows = conn.execute(
             f"""
-            SELECT n.*, COALESCE(a.display_name, a.username) AS actor_name
+            SELECT n.*, COALESCE(a.display_name, a.username) AS actor_name,
+                   COALESCE(t.title, '') AS task_title
             FROM notifications n
             LEFT JOIN users a ON a.id = n.actor_user_id
+            LEFT JOIN tasks t ON t.id = n.task_id
             WHERE {' AND '.join(clauses)}
             ORDER BY n.created_at DESC, n.id DESC
             LIMIT ?
@@ -6054,6 +6531,7 @@ def save_web_push_subscription(
             "SELECT id, user_id FROM web_push_subscriptions WHERE endpoint = ?",
             (endpoint,),
         ).fetchone()
+        should_backfill = existing is None or existing["user_id"] != user_id
         if existing:
             subscription_id = str(existing["id"])
             if existing["user_id"] != user_id:
@@ -6075,22 +6553,36 @@ def save_web_push_subscription(
                 """,
                 (user_id, p256dh, auth, now, subscription_id),
             )
-            return
-
-        count = conn.execute(
-            "SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()[0]
-        if count >= 10:
-            raise ValueError("This account already has 10 registered devices.")
-        conn.execute(
-            """
-            INSERT INTO web_push_subscriptions
-                (id, user_id, endpoint, p256dh, auth, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (_uid(), user_id, endpoint, p256dh, auth, now),
-        )
+        else:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()[0]
+            if count >= 10:
+                raise ValueError("This account already has 10 registered devices.")
+            subscription_id = _uid()
+            conn.execute(
+                """
+                INSERT INTO web_push_subscriptions
+                    (id, user_id, endpoint, p256dh, auth, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (subscription_id, user_id, endpoint, p256dh, auth, now),
+            )
+        if should_backfill:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO web_push_outbox
+                    (id, subscription_id, notification_id, created_at, next_attempt_at)
+                SELECT lower(hex(randomblob(16))), ?, n.id, ?, ?
+                FROM notifications n
+                WHERE n.recipient_user_id = ?
+                  AND n.read_at IS NULL
+                  AND n.dismissed_at IS NULL
+                ORDER BY n.created_at
+                """,
+                (subscription_id, now, now, user_id),
+            )
 
 
 def has_web_push_subscription(user_id: str, endpoint: str) -> bool:
@@ -6121,6 +6613,31 @@ def delete_web_push_subscription_by_id(subscription_id: str) -> None:
         )
 
 
+def _queue_web_push_notification(
+    conn: sqlite3.Connection,
+    user_id: str,
+    notification_id: str,
+    created_at: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO web_push_outbox
+            (id, subscription_id, notification_id, created_at, next_attempt_at)
+        SELECT lower(hex(randomblob(16))), id, ?, ?, ?
+        FROM web_push_subscriptions
+        WHERE user_id = ?
+        ON CONFLICT(subscription_id, notification_id) DO UPDATE SET
+            created_at = excluded.created_at,
+            next_attempt_at = excluded.next_attempt_at,
+            lease_until = NULL,
+            attempts = 0,
+            last_error = '',
+            sent_at = NULL
+        """,
+        (notification_id, created_at, created_at, user_id),
+    )
+
+
 def claim_web_push_outbox(limit: int = 5) -> list[dict[str, Any]]:
     now = datetime.now(timezone.utc)
     now_text = now.isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -6133,13 +6650,17 @@ def claim_web_push_outbox(limit: int = 5) -> list[dict[str, Any]]:
             """
             SELECT q.id AS outbox_id, s.id AS subscription_id,
                    s.endpoint, s.p256dh, s.auth,
-                   n.id AS notification_id, n.title, n.body, n.target_url
+                   n.id AS notification_id, n.title, n.body, n.target_url,
+                   n.created_at,
+                   COALESCE(a.display_name, a.username, '') AS actor_name,
+                   COALESCE(t.title, '') AS task_title
             FROM web_push_outbox q
             JOIN web_push_subscriptions s ON s.id = q.subscription_id
             JOIN notifications n ON n.id = q.notification_id
             JOIN users u ON u.id = s.user_id
+            LEFT JOIN users a ON a.id = n.actor_user_id
+            LEFT JOIN tasks t ON t.id = n.task_id
             WHERE q.sent_at IS NULL
-              AND q.attempts < 8
               AND q.next_attempt_at <= ?
               AND (q.lease_until IS NULL OR q.lease_until <= ?)
               AND n.read_at IS NULL
@@ -6179,10 +6700,7 @@ def retry_web_push(outbox_id: str, error_code: str) -> bool:
         if not row:
             return False
         attempts = int(row["attempts"]) + 1
-        if attempts >= 8:
-            conn.execute("DELETE FROM web_push_outbox WHERE id = ?", (outbox_id,))
-            return False
-        delay_seconds = min(60 * (2 ** attempts), 3600)
+        delay_seconds = min(60 * (2 ** min(attempts, 10)), 3600)
         next_attempt = (
             datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
         ).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -7198,3 +7716,16 @@ def get_slack_token(user_id: str) -> Optional[dict[str, Any]]:
 def delete_slack_token(user_id: str) -> None:
     with connect() as conn:
         conn.execute("DELETE FROM slack_tokens WHERE user_id = ?", (user_id,))
+
+
+def list_slack_user_ids() -> list[str]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.user_id FROM slack_tokens s
+            JOIN users u ON u.id = s.user_id
+            WHERE u.status = 'active'
+            ORDER BY s.user_id
+            """
+        ).fetchall()
+    return [str(row["user_id"]) for row in rows]

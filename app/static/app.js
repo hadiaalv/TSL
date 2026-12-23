@@ -1,5 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
+const json = (method, body) => ({ method, body: JSON.stringify(body || {}) });
 
 let history = [];
 let businessesCache = [];
@@ -16,49 +17,97 @@ let timeLogDepartments = [];
 let timeLogMembers = [];
 let timelogSummaryText = "";
 let notificationSeen = null;
+const notificationToastQueue = [];
+const activeNotificationToastIds = new Set();
 let notificationSoundEnabled = false;
 let notificationAudioReady = false;
 let notificationRefreshPromise = null;
 let notificationPollTimer = null;
 let notificationPollHandler = null;
 let notificationVisibilityHandler = null;
-let notificationEventSource = null;
 let actionToastTimer = null;
 let upcomingEventsCache = [];
 let brandWorkloadCache = [];
 let pwaRegistration = null;
 let deferredInstallPrompt = null;
 let pushConfig = null;
+let slackUnreadPollInFlight = false;
+const apiGetCache = new Map();
+const apiGetInFlight = new Map();
+const API_GET_CACHE_MS = 15_000;
+let apiCacheGeneration = 0;
 
 const SIDEBAR_STATE_KEY = "tsl.sidebar.collapsed";
 const SIDEBAR_SECTION_KEY = "tsl.sidebar.sections";
 const MAX_LOGO_SIZE = 4 * 1024 * 1024;
 const NOTIFICATION_POLL_INTERVAL_MS = 10_000;
 
+function pendingTasksPromptKey() {
+  return `tsl.pending-tasks-prompt:${currentUserId}`;
+}
+
+function clearPendingTasksPrompt() {
+  try {
+    if (currentUserId) sessionStorage.removeItem(pendingTasksPromptKey());
+  } catch {
+    // The prompt will be eligible again after the next page load.
+  }
+}
+
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   const isFormData = opts.body instanceof FormData;
   const method = String(opts.method || "GET").toUpperCase();
+  const cacheable = method === "GET"
+    && !/^\/api\/(auth\/me|notifications|announcements|attendance|time|google|slack|push|health)(?:\/|\?|$)/.test(path);
+  if (cacheable) {
+    const cached = apiGetCache.get(path);
+    if (cached && cached.expiresAt > Date.now()) return cached.data;
+    const pending = apiGetInFlight.get(path);
+    if (pending) return pending;
+  }
   if (!isFormData && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";
   }
   headers["ngrok-skip-browser-warning"] = "true";
-  const res = await fetch(path, {
-    ...opts,
-    headers,
-    credentials: "same-origin",
-  });
-  if (res.status === 401) {
-    stopNotificationPolling();
-    window.location.href = "/login";
-    throw new Error("Unauthorized");
+  const request = (async () => {
+    const requestGeneration = apiCacheGeneration;
+    const res = await fetch(path, {
+      ...opts,
+      headers,
+      credentials: "same-origin",
+    });
+    if (res.status === 401) {
+      apiCacheGeneration += 1;
+      apiGetCache.clear();
+      apiGetInFlight.clear();
+      clearPendingTasksPrompt();
+      stopNotificationPolling();
+      window.location.href = "/login";
+      throw new Error("Unauthorized");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || data.message || res.statusText);
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+      apiCacheGeneration += 1;
+      apiGetCache.clear();
+      apiGetInFlight.clear();
+      showActionToast("Action completed successfully");
+    } else if (cacheable && requestGeneration === apiCacheGeneration) {
+      apiGetCache.set(path, { data, expiresAt: Date.now() + API_GET_CACHE_MS });
+      while (apiGetCache.size > 100) {
+        apiGetCache.delete(apiGetCache.keys().next().value);
+      }
+    }
+    return data;
+  })();
+  if (!cacheable) return request;
+  apiGetInFlight.set(path, request);
+  try {
+    return await request;
+  } finally {
+    if (apiGetInFlight.get(path) === request) apiGetInFlight.delete(path);
   }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || data.message || res.statusText);
-  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
-    showActionToast("Action completed successfully");
-  }
-  return data;
 }
 
 function setPushStatus(message, isError = false) {
@@ -424,6 +473,10 @@ setInterval(tickTaskTimers, 1000);
 
 function currentRoute() {
   const hash = (location.hash || "#home").replace(/^#/, "");
+  const internationalDaysRoute = hash.match(/^calendar\/international-days(?:\/([^/]+))?$/);
+  if (internationalDaysRoute) {
+    return { view: "calendar", tab: "international-days", eventId: internationalDaysRoute[1] || "" };
+  }
   if (hash.startsWith("brand/")) return { view: "brand", businessId: hash.slice(6) };
   if (hash.startsWith("tasks/")) return { view: "workspace", scope: hash.slice(6), nav: hash };
   if (hash.startsWith("dept/")) return { view: "workspace", scope: "dept", departmentId: hash.slice(5), nav: hash };
@@ -438,7 +491,7 @@ function routeAllowedForRole(route) {
   if (route.view === "brand") {
     return businessesCache.some((business) => business.id === route.businessId);
   }
-  return ["home", "brands", "work", "timelog", "attendance", "calendar", "notifications", "announcements", "profile", "publishing-plan", "brand-manual", "requests"].includes(route.view);
+  return ["home", "brands", "work", "timelog", "attendance", "calendar", "notifications", "announcements", "profile", "publishing-plan", "brand-manual", "requests", "ai", "chat"].includes(route.view);
 }
 
 function setRoute(route, { replace = false } = {}) {
@@ -799,6 +852,7 @@ async function refreshBusinesses() {
   businessesCache = list;
   renderBrandSurface();
   populateBrandSelects();
+  return list;
 }
 
 function renderTaskCard(task) {
@@ -879,7 +933,7 @@ async function refreshTasks() {
   boardTasks = tasks;
   renderOpenWork(tasks);
   renderBrandSurface();
-  if (activeBoard) {
+  if (activeBoard && currentRoute().view === "brand") {
     const fresh = businessesCache.find((item) => item.id === activeBoard.id);
     if (fresh) {
       activeBoard = fresh;
@@ -1026,7 +1080,6 @@ function renderBoardTask(task) {
   return `<article class="board-task" draggable="true" data-task-id="${esc(task.id)}">
     <h4>${esc(task.title)}</h4>
     <div class="board-task-meta">
-      <span>${esc(task.category || "other")}</span>
       ${task.owner && task.owner !== "me" ? `<span>${esc(task.owner)}</span>` : ""}
       ${task.deadline ? `<span>Due ${esc(task.deadline.slice(0, 10))}</span>` : ""}
       ${taskTimerMarkup(task)}
@@ -1266,18 +1319,26 @@ async function openBoard(businessId, focusTaskId = "") {
   }
   if (!business) throw new Error("Brand not found.");
   activeBoard = business;
-  await api(`/api/businesses/${encodeURIComponent(business.id)}/visit`, { method: "POST", body: "{}" });
-  await refreshBusinesses();
   $("#board-title").textContent = business.name;
   $("#board-description").textContent = business.description || "Organize this brand's work together.";
   $("#board-brand-logo").innerHTML = logoMarkup(business, "brand-logo-header-mark");
   $("#board-status").textContent = "";
-  await Promise.all([refreshTeamMembers(), loadBoard(business), refreshEvents()]);
   setBrandTab("board");
   resetSopForm();
-  await Promise.all([refreshBrandLinks(), refreshBrandSops()]);
-
+  resetChecklistCreateForm();
   $$(".biz-open").forEach((button) => button.classList.toggle("active", button.dataset.id === business.id));
+  api(`/api/businesses/${encodeURIComponent(business.id)}/visit`, {
+    method: "POST",
+    body: "{}",
+  }).catch((error) => console.warn("Could not record brand visit:", error.message));
+
+  await Promise.all([
+    refreshTeamMembers(),
+    loadBoard(business),
+    refreshEvents(),
+    refreshBrandLinks(),
+    refreshBrandSops(),
+  ]);
 
   if (focusTaskId) {
     const task = $(`[data-task-id="${CSS.escape(focusTaskId)}"]`);
@@ -1351,9 +1412,18 @@ function setBrandTab(name) {
 
 function resetSopForm() {
   editingSopId = "";
-  $("#brand-sop-form")?.reset();
+  const form = $("#brand-sop-form");
+  form?.reset();
+  form?.classList.add("hidden");
   $("#brand-sop-submit").textContent = "Add SOP";
   $("#brand-sop-cancel").classList.add("hidden");
+}
+
+function resetChecklistCreateForm() {
+  const form = $("#brand-checklist-create-form");
+  form?.reset();
+  form?.classList.add("hidden");
+  $("#brand-checklist-create-error")?.classList.add("hidden");
 }
 
 async function refreshBrandSops() {
@@ -1370,9 +1440,27 @@ async function refreshBrandSops() {
             : "";
           const body = sop.content ? `<div class="brand-sop-body">${esc(sop.content)}</div>` : "";
           const actions = currentCanManage
-            ? `<span><button type="button" class="text-link" data-edit-sop="${esc(sop.id)}">Edit</button><button type="button" class="text-link" data-delete-sop="${esc(sop.id)}">Delete</button></span>`
+            ? `<span class="brand-sop-actions"><button type="button" class="text-link" data-edit-sop="${esc(sop.id)}">Edit</button><button type="button" class="brand-checklist-delete" data-delete-sop="${esc(sop.id)}">Delete</button></span>`
             : "";
-          return `<article class="brand-sop-card"><div class="brand-sop-head"><strong>${esc(sop.title)}</strong>${actions}</div>${body}${link}</article>`;
+          const checklist = sop.checklist || [];
+          const completedCount = checklist.filter((item) => item.completed).length;
+          const progress = checklist.length
+            ? Math.round((completedCount / checklist.length) * 100)
+            : 0;
+          const maxProgress = Math.max(checklist.length, 1);
+          const checklistMarkup = `<section class="brand-sop-checklist">
+            <header><span class="brand-checklist-percent">${progress}%</span>
+              <div class="brand-checklist-progress" role="progressbar" aria-label="Checklist progress" aria-valuemin="0" aria-valuemax="${maxProgress}" aria-valuenow="${completedCount}"><span style="width:${progress}%"></span></div>
+            </header>
+            ${checklist.length ? `<ul>${checklist.map((item, index) => `<li class="brand-checklist-item${item.completed ? " is-complete" : ""}">
+              <label><input type="checkbox" data-checklist-toggle="${esc(item.id)}" ${item.completed ? "checked" : ""} aria-label="Mark ${esc(item.title)} ${item.completed ? "incomplete" : "complete"}" /><span>${esc(item.title)}</span></label>
+              ${item.completed ? `<small>Completed${item.completed_by_name ? ` by ${esc(item.completed_by_name)}` : ""}${item.completed_at ? ` · ${esc(formatTimestamp(item.completed_at))}` : ""}</small>` : ""}
+              ${currentCanManage ? `<details class="brand-checklist-menu"><summary aria-label="More checklist actions">•••</summary><div><button type="button" data-move-checklist="${esc(item.id)}" data-direction="up" ${index === 0 ? "disabled" : ""}>Move up</button><button type="button" data-move-checklist="${esc(item.id)}" data-direction="down" ${index === checklist.length - 1 ? "disabled" : ""}>Move down</button><button type="button" data-edit-checklist="${esc(item.id)}">Edit</button><button type="button" data-delete-checklist="${esc(item.id)}">Remove</button></div></details>` : ""}
+              ${currentCanManage ? `<form class="brand-checklist-edit hidden" data-checklist-edit-form="${esc(item.id)}" data-sop-id="${esc(sop.id)}"><input name="title" value="${esc(item.title)}" maxlength="240" required aria-label="Checklist item" /><button type="submit">Save</button><button type="button" class="ghost" data-cancel-checklist-edit>Cancel</button></form>` : ""}
+            </li>`).join("")}</ul>` : `<p class="muted">No checklist steps yet.</p>`}
+            ${currentCanManage ? `<form class="brand-checklist-add" data-checklist-add data-sop-id="${esc(sop.id)}"><input name="title" maxlength="240" required placeholder="Add a checklist step…" aria-label="New checklist step" /><button type="submit">Add step</button></form>` : ""}
+          </section>`;
+          return `<article class="brand-sop-card" data-sop-id="${esc(sop.id)}"><div class="brand-sop-head"><div class="brand-sop-title"><span class="brand-checklist-mark" aria-hidden="true">✓</span><strong>${esc(sop.title)}</strong></div>${actions}</div>${body}${link}${checklistMarkup}</article>`;
         })
         .join("")
     : `<p class="muted">${currentCanManage ? "No SOPs yet. Add the first one below." : "No SOPs available yet."}</p>`;
@@ -1381,6 +1469,47 @@ async function refreshBrandSops() {
 function bindBrandTabs() {
   $$(".brand-tab").forEach((tab) => tab.addEventListener("click", () => setBrandTab(tab.dataset.brandTab)));
   $("#brand-sop-cancel")?.addEventListener("click", resetSopForm);
+  $("#brand-sop-create-open")?.addEventListener("click", () => {
+    resetChecklistCreateForm();
+    $("#brand-sop-form")?.classList.remove("hidden");
+    $("#brand-sop-title").focus();
+  });
+  $("#brand-checklist-create-open")?.addEventListener("click", () => {
+    resetSopForm();
+    $("#brand-checklist-create-form")?.classList.remove("hidden");
+    $("#brand-checklist-create-form")?.elements.title.focus();
+  });
+  $("#brand-checklist-create-cancel")?.addEventListener("click", resetChecklistCreateForm);
+  $("#brand-checklist-create-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!activeBoard) return;
+    const form = event.currentTarget;
+    const title = form.elements.title.value.trim();
+    const submit = form.querySelector('button[type="submit"]');
+    const error = $("#brand-checklist-create-error");
+    error.classList.add("hidden");
+    if (!title) {
+      error.textContent = "Enter a name for this checklist.";
+      error.classList.remove("hidden");
+      form.elements.title.focus();
+      return;
+    }
+    submit.disabled = true;
+    try {
+      await api(`/api/businesses/${encodeURIComponent(activeBoard.id)}/sops`, json("POST", {
+        title,
+        content: "",
+        url: "",
+      }));
+      resetChecklistCreateForm();
+      await refreshBrandSops();
+    } catch (requestError) {
+      error.textContent = `Could not create checklist: ${requestError.message}`;
+      error.classList.remove("hidden");
+    } finally {
+      submit.disabled = false;
+    }
+  });
   $("#brand-sop-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!activeBoard) return;
@@ -1403,21 +1532,122 @@ function bindBrandTabs() {
     if (!activeBoard) return;
     const edit = event.target.closest("[data-edit-sop]");
     const del = event.target.closest("[data-delete-sop]");
-    if (edit) {
+    const checklistMove = event.target.closest("[data-move-checklist]");
+    const checklistEdit = event.target.closest("[data-edit-checklist]");
+    const checklistCancel = event.target.closest("[data-cancel-checklist-edit]");
+    const checklistDelete = event.target.closest("[data-delete-checklist]");
+    if (checklistMove) {
+      const card = checklistMove.closest(".brand-sop-card");
+      const sop = brandSopsCache.find((entry) => entry.id === card?.dataset.sopId);
+      const steps = sop?.checklist || [];
+      const position = steps.findIndex(
+        (item) => item.id === checklistMove.dataset.moveChecklist,
+      );
+      const targetPosition = position + (checklistMove.dataset.direction === "up" ? -1 : 1);
+      if (!sop || position < 0 || targetPosition < 0 || targetPosition >= steps.length) return;
+      checklistMove.disabled = true;
+      try {
+        await api(
+          `/api/businesses/${encodeURIComponent(activeBoard.id)}/sops/${encodeURIComponent(sop.id)}/checklist/${encodeURIComponent(checklistMove.dataset.moveChecklist)}`,
+          json("PATCH", { position: targetPosition }),
+        );
+        await refreshBrandSops();
+      } catch (error) {
+        checklistMove.disabled = false;
+        $("#board-status").textContent = `Could not reorder checklist steps: ${error.message}`;
+      }
+    } else if (edit) {
       const sop = brandSopsCache.find((item) => item.id === edit.dataset.editSop);
       if (!sop) return;
       editingSopId = sop.id;
+      resetChecklistCreateForm();
+      $("#brand-sop-form").classList.remove("hidden");
       $("#brand-sop-title").value = sop.title;
       $("#brand-sop-content").value = sop.content || "";
       $("#brand-sop-url").value = sop.url || "";
       $("#brand-sop-submit").textContent = "Save SOP";
       $("#brand-sop-cancel").classList.remove("hidden");
       $("#brand-sop-title").focus();
+    } else if (checklistEdit) {
+      const item = checklistEdit.closest(".brand-checklist-item");
+      item?.querySelector("label")?.classList.add("hidden");
+      const menu = item?.querySelector(".brand-checklist-menu");
+      if (menu) {
+        menu.open = false;
+        menu.classList.add("hidden");
+      }
+      const form = item?.querySelector("[data-checklist-edit-form]");
+      form?.classList.remove("hidden");
+      form?.elements.title.focus();
+    } else if (checklistCancel) {
+      const item = checklistCancel.closest(".brand-checklist-item");
+      item?.querySelector("label")?.classList.remove("hidden");
+      item?.querySelector(".brand-checklist-menu")?.classList.remove("hidden");
+      item?.querySelector("[data-checklist-edit-form]")?.classList.add("hidden");
+    } else if (checklistDelete) {
+      const item = checklistDelete.closest(".brand-checklist-item");
+      const sopId = item?.querySelector("[data-checklist-edit-form]")?.dataset.sopId
+        || checklistDelete.closest(".brand-sop-card")?.dataset.sopId;
+      const sop = brandSopsCache.find((entry) => entry.id === sopId);
+      if (!sop || !confirm("Remove this checklist step?")) return;
+      try {
+        await api(`/api/businesses/${encodeURIComponent(activeBoard.id)}/sops/${encodeURIComponent(sop.id)}/checklist/${encodeURIComponent(checklistDelete.dataset.deleteChecklist)}`, { method: "DELETE" });
+        await refreshBrandSops();
+      } catch (error) {
+        $("#board-status").textContent = `Could not remove checklist step: ${error.message}`;
+      }
     } else if (del) {
-      if (!confirm("Delete this SOP?")) return;
-      await api(`/api/businesses/${encodeURIComponent(activeBoard.id)}/sops/${encodeURIComponent(del.dataset.deleteSop)}`, { method: "DELETE" });
-      if (editingSopId === del.dataset.deleteSop) resetSopForm();
+      const sop = brandSopsCache.find((item) => item.id === del.dataset.deleteSop);
+      if (!sop || !confirm(`Delete "${sop.title}" and all its checklist steps?`)) return;
+      try {
+        await api(`/api/businesses/${encodeURIComponent(activeBoard.id)}/sops/${encodeURIComponent(del.dataset.deleteSop)}`, { method: "DELETE" });
+        if (editingSopId === del.dataset.deleteSop) resetSopForm();
+        await refreshBrandSops();
+      } catch (error) {
+        $("#board-status").textContent = `Could not delete checklist: ${error.message}`;
+      }
+    }
+  });
+  $("#brand-sops-list")?.addEventListener("submit", async (event) => {
+    const form = event.target.closest("[data-checklist-add], [data-checklist-edit-form]");
+    if (!form || !activeBoard) return;
+    event.preventDefault();
+    const sopId = form.dataset.sopId;
+    const isEdit = form.hasAttribute("data-checklist-edit-form");
+    const itemId = form.dataset.checklistEditForm;
+    const path = `/api/businesses/${encodeURIComponent(activeBoard.id)}/sops/${encodeURIComponent(sopId)}/checklist`;
+    const button = form.querySelector('button[type="submit"], button:not([type])');
+    if (button) button.disabled = true;
+    try {
+      if (isEdit) {
+        await api(`${path}/${encodeURIComponent(itemId)}`, json("PATCH", { title: form.elements.title.value.trim() }));
+      } else {
+        await api(path, json("POST", { title: form.elements.title.value.trim() }));
+      }
       await refreshBrandSops();
+    } catch (error) {
+      $("#board-status").textContent = `Could not save checklist step: ${error.message}`;
+      if (button) button.disabled = false;
+    }
+  });
+  $("#brand-sops-list")?.addEventListener("change", async (event) => {
+    const checkbox = event.target.closest("[data-checklist-toggle]");
+    if (!checkbox || !activeBoard) return;
+    const sop = brandSopsCache.find((entry) =>
+      (entry.checklist || []).some((item) => item.id === checkbox.dataset.checklistToggle)
+    );
+    if (!sop) return;
+    checkbox.disabled = true;
+    try {
+      await api(
+        `/api/businesses/${encodeURIComponent(activeBoard.id)}/sops/${encodeURIComponent(sop.id)}/checklist/${encodeURIComponent(checkbox.dataset.checklistToggle)}`,
+        json("PATCH", { completed: checkbox.checked }),
+      );
+      await refreshBrandSops();
+    } catch (error) {
+      checkbox.checked = !checkbox.checked;
+      checkbox.disabled = false;
+      $("#board-status").textContent = `Could not update checklist progress: ${error.message}`;
     }
   });
 }
@@ -1802,6 +2032,16 @@ async function refreshNotifications() {
 async function refreshNotificationCenter() {
   const data = await api("/api/notifications?limit=200");
   const items = data.items || [];
+  const unreadItemIds = new Set(items.filter((item) => !item.read_at).map((item) => item.id));
+  for (let index = notificationToastQueue.length - 1; index >= 0; index -= 1) {
+    if (!unreadItemIds.has(notificationToastQueue[index].id)) notificationToastQueue.splice(index, 1);
+  }
+  const toastRoot = $("#notification-toasts");
+  Array.from(toastRoot?.querySelectorAll(".reminder-toast") || []).forEach((toast) => {
+    if (!unreadItemIds.has(toast.dataset.notificationId)) {
+      toast.querySelector("[data-dismiss-reminder]")?.click();
+    }
+  });
   notificationSoundEnabled = !!data.sound_enabled;
   setNotificationSyncStatus("success", `Live · checked ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`);
   const soundToggle = $("#notification-sound");
@@ -1858,20 +2098,13 @@ async function refreshNotificationCenter() {
       }
     });
   });
-  const currentIds = new Set(items.map((item) => item.id));
   const newItems = notificationSeen
-    ? items.filter((item) => !notificationSeen.has(item.id) && !item.read_at)
-    : [];
+    ? items.filter((item) => !item.read_at && notificationSeen.get(item.id) !== item.created_at)
+    : items.filter((item) => !item.read_at);
   if (newItems.length) {
-    const reminderShown = newItems
-      .filter((item) => item.notification_type === "task_reminder")
-      .map(showInAppReminder)
-      .some(Boolean);
-    if (reminderShown || newItems.some((item) => item.notification_type !== "task_reminder")) {
-      playNotificationSound();
-    }
+    if (queueInAppReminders(newItems)) playNotificationSound();
   }
-  notificationSeen = currentIds;
+  notificationSeen = new Map(items.map((item) => [item.id, item.created_at]));
   return data;
 }
 
@@ -1882,17 +2115,40 @@ function setNotificationSyncStatus(state, message) {
   status.dataset.state = state;
 }
 
+function queueInAppReminders(items) {
+  let queued = false;
+  for (const item of items) {
+    if (
+      activeNotificationToastIds.has(item.id)
+      || notificationToastQueue.some((queued) => queued.id === item.id)
+    ) continue;
+    notificationToastQueue.push(item);
+    queued = true;
+  }
+  return drainInAppReminders() || queued;
+}
+
+function drainInAppReminders() {
+  let shown = false;
+  while (activeNotificationToastIds.size < 3 && notificationToastQueue.length) {
+    const item = notificationToastQueue.shift();
+    if (showInAppReminder(item)) shown = true;
+  }
+  return shown;
+}
+
 function showInAppReminder(item) {
   const toastRoot = $("#notification-toasts");
   if (!toastRoot) return false;
   const now = Date.now();
+  const claimId = `${item.id}:${item.created_at || ""}`;
   let claims = {};
   try {
-    claims = JSON.parse(localStorage.getItem("tsl.reminder-toast-claims") || "{}");
+    claims = JSON.parse(localStorage.getItem("tsl.notification-toast-claims") || "{}");
     claims = Object.fromEntries(Object.entries(claims).filter(([, expiresAt]) => expiresAt > now));
-    if (claims[item.id]) return false;
-    claims[item.id] = now + 24 * 60 * 60 * 1000;
-    localStorage.setItem("tsl.reminder-toast-claims", JSON.stringify(claims));
+    if (claims[claimId]) return false;
+    claims[claimId] = now + 24 * 60 * 60 * 1000;
+    localStorage.setItem("tsl.notification-toast-claims", JSON.stringify(claims));
   } catch {
     // Continue with a per-tab toast if browser storage is unavailable.
   }
@@ -1903,18 +2159,28 @@ function showInAppReminder(item) {
   toast.innerHTML = `
     <div class="reminder-toast-copy">
       <strong>${esc(item.title)}</strong>
-      <p>${esc(item.body || "A task needs your attention.")}</p>
+      <p>${esc(item.body || "You have a new workspace notification.")}</p>
+      ${item.actor_name || item.task_title ? `<small>${item.actor_name ? `From ${esc(item.actor_name)}` : ""}${item.actor_name && item.task_title ? " · " : ""}${item.task_title ? `Task: ${esc(item.task_title)}` : ""}</small>` : ""}
       <time>${esc(formatTimestamp(item.created_at))}</time>
     </div>
     <div class="reminder-toast-actions">
-      <button type="button" data-open-reminder>Open task</button>
-      <button type="button" data-dismiss-reminder aria-label="Dismiss reminder">Dismiss</button>
+      <button type="button" data-open-reminder>Open</button>
+      <button type="button" data-dismiss-reminder aria-label="Dismiss notification banner">Dismiss</button>
     </div>`;
   toastRoot.append(toast);
-  const timeout = window.setTimeout(() => toast.remove(), 12_000);
-  toast.querySelector("[data-dismiss-reminder]").addEventListener("click", () => {
+  activeNotificationToastIds.add(item.id);
+  let removed = false;
+  const removeToast = () => {
+    if (removed) return;
+    removed = true;
     window.clearTimeout(timeout);
     toast.remove();
+    activeNotificationToastIds.delete(item.id);
+    drainInAppReminders();
+  };
+  const timeout = window.setTimeout(removeToast, 12_000);
+  toast.querySelector("[data-dismiss-reminder]").addEventListener("click", () => {
+    removeToast();
   });
   toast.querySelector("[data-open-reminder]").addEventListener("click", async () => {
     try {
@@ -1922,50 +2188,16 @@ function showInAppReminder(item) {
       await openNotificationTarget(item.target_url);
       await refreshNotifications();
     } catch (error) {
-      setStatus(`Could not open reminder: ${error.message}`);
+      setStatus(`Could not open notification: ${error.message}`);
     } finally {
-      window.clearTimeout(timeout);
-      toast.remove();
+      removeToast();
     }
   });
   return true;
 }
 
-function startNotificationStream() {
-  if (notificationEventSource || typeof EventSource === "undefined") return;
-  try {
-    notificationEventSource = new EventSource("/api/notifications/stream");
-    notificationEventSource.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        if (data && data.type === "refresh") {
-          refreshNotifications().catch((error) => {
-            console.warn("Notification refresh failed:", error.message);
-          });
-        }
-      } catch {
-        // Ignore malformed events; the interval poll remains as fallback.
-      }
-    };
-    notificationEventSource.onerror = () => {
-      // EventSource reconnects automatically; polling covers any gap.
-    };
-  } catch (error) {
-    console.warn("Notification stream unavailable:", error.message);
-    notificationEventSource = null;
-  }
-}
-
-function stopNotificationStream() {
-  if (notificationEventSource) {
-    notificationEventSource.close();
-    notificationEventSource = null;
-  }
-}
-
 function startNotificationPolling() {
   if (notificationPollTimer) return;
-  startNotificationStream();
   notificationPollHandler = () => {
     refreshNotifications().catch((error) => {
       setNotificationSyncStatus("error", "Connection interrupted · retrying automatically");
@@ -1986,7 +2218,6 @@ function startNotificationPolling() {
 }
 
 function stopNotificationPolling() {
-  stopNotificationStream();
   if (notificationPollTimer) window.clearInterval(notificationPollTimer);
   notificationPollTimer = null;
   if (notificationPollHandler) {
@@ -2133,7 +2364,65 @@ async function refreshSession() {
   }
 }
 
+async function showPendingTasksOnLogin() {
+  if (!currentUserId) return;
+  const promptKey = pendingTasksPromptKey();
+  try {
+    if (sessionStorage.getItem(promptKey) === "1") return;
+  } catch {
+    // Continue without a cross-page prompt marker when storage is unavailable.
+  }
+
+  let tasks;
+  try {
+    tasks = await api("/api/tasks?view=mine&limit=1000");
+  } catch (error) {
+    setStatus(`Could not load your pending tasks: ${error.message}`);
+    return;
+  }
+
+  try {
+    sessionStorage.setItem(promptKey, "1");
+  } catch {
+    // The in-memory modal still works without persistent session storage.
+  }
+
+  const pending = tasks.filter((task) => !["done", "cancelled", "archived"].includes(task.status));
+  if (!pending.length) return;
+  const list = $("#pending-tasks-list");
+  const modal = $("#pending-tasks-modal");
+  if (!list || !modal) return;
+
+  $("#pending-tasks-title").textContent = `Your pending tasks (${pending.length})`;
+  list.innerHTML = pending.map((task) => `
+    <button type="button" class="pending-task-item" data-pending-task="${esc(task.id)}">
+      <strong>${esc(task.title)}</strong>
+      <span>${esc(task.business_name || "Workspace task")} · ${esc(task.status.replace(/_/g, " "))}${task.deadline ? ` · Due ${esc(String(task.deadline).slice(0, 10))}` : ""}</span>
+    </button>`).join("");
+  modal.classList.remove("hidden");
+  modal.querySelector("[data-pending-close]")?.focus();
+}
+
 function attachGlobalHandlers() {
+  const pendingTasksModal = $("#pending-tasks-modal");
+  pendingTasksModal?.addEventListener("click", async (event) => {
+    const taskButton = event.target.closest("[data-pending-task]");
+    if (taskButton) {
+      pendingTasksModal.classList.add("hidden");
+      try {
+        await window.TSLWorkspace.openTask(taskButton.dataset.pendingTask);
+      } catch (error) {
+        setStatus(`Could not open task: ${error.message}`);
+      }
+      return;
+    }
+    if (event.target === pendingTasksModal || event.target.closest("[data-pending-close]")) {
+      pendingTasksModal.classList.add("hidden");
+    } else if (event.target.closest("[data-pending-view-all]")) {
+      pendingTasksModal.classList.add("hidden");
+      setRoute("tasks/mine");
+    }
+  });
   $("#push-toggle")?.addEventListener("click", togglePushNotifications);
   $("#pwa-install")?.addEventListener("click", async () => {
     if (/iphone|ipad|ipod/i.test(navigator.userAgent) && !deferredInstallPrompt) {
@@ -2169,6 +2458,7 @@ function attachGlobalHandlers() {
   });
   window.addEventListener("storage", (event) => {
     if (event.key !== "tsl.session.logged-out" || !event.newValue) return;
+    clearPendingTasksPrompt();
     stopNotificationPolling();
     window.location.href = "/login";
   });
@@ -2177,6 +2467,7 @@ function attachGlobalHandlers() {
       setProfileMenu(false);
       closeNotificationPanel();
       $("#event-details-modal")?.classList.add("hidden");
+      $("#pending-tasks-modal")?.classList.add("hidden");
     }
   });
   $("#brand-search")?.addEventListener("input", renderBrandSurface);
@@ -2391,7 +2682,7 @@ function attachGlobalHandlers() {
           title: $("#board-task-title").value.trim(),
           owner: $("#board-task-owner").value,
           deadline: $("#board-task-due").value || null,
-          category: $("#board-task-category").value || "other",
+          category: "other",
           status: "open",
           source: "board",
           approver_name: $("#board-task-approver").value.trim(),
@@ -2405,9 +2696,6 @@ function attachGlobalHandlers() {
       $("#board-task-requires-approval").checked = false;
       $("#board-task-approver-user").value = "";
       $("#board-task-approver-user").disabled = true;
-      if (!$("#board-task-category").value) {
-        $("#board-task-category").value = "other";
-      }
       $("#board-status").textContent = "";
       await Promise.all([refreshTasks(), refreshBrief(), refreshActivity()]);
       await openBoard(activeBoard.id);
@@ -2703,6 +2991,7 @@ function attachGlobalHandlers() {
 
   $("#btn-logout")?.addEventListener("click", async () => {
     stopNotificationPolling();
+    clearPendingTasksPrompt();
     try {
       await removePushSubscriptionForLogout();
     } catch (error) {
@@ -3021,10 +3310,11 @@ function updateSlackNavBadge() {
   });
 }
 
-function showSlackDesktopNotification(info) {
+async function showSlackDesktopNotification(info) {
   if (!("Notification" in window) || Notification.permission !== "granted") return;
   const where = info.kind === "dm" ? "" : ` in ${info.kind === "channel" ? "#" : ""}${info.name}`;
   try {
+    if (await pwaRegistration?.pushManager.getSubscription()) return;
     const n = new Notification(`Slack: ${info.user}${where}`, { body: info.text, tag: `slack-${info.ts}` });
     n.onclick = () => {
       window.focus();
@@ -3037,7 +3327,8 @@ function showSlackDesktopNotification(info) {
 }
 
 async function pollSlackUnread() {
-  if (!slackState.connected || document.hidden && slackState.unreadSeen) return;
+  if (!slackState.connected || slackUnreadPollInFlight) return;
+  slackUnreadPollInFlight = true;
   try {
     const data = await api("/api/slack/unread");
     const next = data.items || {};
@@ -3060,6 +3351,8 @@ async function pollSlackUnread() {
     }
   } catch (error) {
     console.warn("Slack unread check failed:", error.message);
+  } finally {
+    slackUnreadPollInFlight = false;
   }
 }
 
@@ -3397,6 +3690,19 @@ async function applyRoute() {
   applyRouteView(route);
   if (route.view === "timelog") refreshTimeLog();
   if (route.view === "attendance") window.TSLAttendance?.onRoute();
+  if (route.view === "work") {
+    Promise.all([refreshTasks(), refreshBrief()]).catch((error) => {
+      setStatus(`Could not load open work: ${error.message}`);
+    });
+  }
+  if (route.view === "brands") {
+    Promise.all([refreshBusinesses(), refreshBrief()]).catch((error) => {
+      setStatus(`Could not load brands: ${error.message}`);
+    });
+  }
+  if (route.view === "calendar") {
+    refreshEvents().catch((error) => setStatus(`Could not load events: ${error.message}`));
+  }
   if (route.view === "home") {
     if (window.TSLDashboard?.onRoute) {
       window.TSLDashboard.onRoute();
@@ -3455,20 +3761,12 @@ async function initialize() {
   });
 
   await refreshSession();
+  applyRoute().catch((error) => setStatus(`Could not load this page: ${error.message}`));
   startNotificationPolling();
   window.TSLAttendance?.start();
   initializePwa().catch((error) => {
     setPushStatus(`App setup failed: ${error.message}`, true);
   });
-  const initialRoute = currentRoute();
-  if (initialRoute.view === "home") await applyRoute();
-  try {
-    await refreshAll();
-  } catch (error) {
-    console.error("Initial workspace data refresh failed:", error);
-    setStatus(`Some workspace data could not be loaded: ${error.message}`);
-  }
-  if (initialRoute.view !== "home") await applyRoute();
 
   if (new URLSearchParams(location.search).get("google") === "connected") {
     setStatus("Google connected.");
@@ -3489,6 +3787,8 @@ async function initialize() {
     } catch (error) {
       setStatus(`Could not open linked task: ${error.message}`);
     }
+  } else {
+    await showPendingTasksOnLogin();
   }
 
   startSlackBackgroundPolling();

@@ -1161,7 +1161,7 @@ a.posting-plan-link:hover { text-decoration: underline; }
   box-shadow: 0 3px 8px rgba(49, 91, 214, .18);
 }
 #board-modal .board-task-form {
-  grid-template-columns: minmax(220px, 2fr) minmax(165px, 1fr) minmax(145px, .8fr) minmax(180px, 1.1fr) auto auto;
+  grid-template-columns: minmax(220px, 2fr) minmax(165px, 1fr) minmax(145px, .8fr) minmax(180px, 1.1fr) auto;
   align-items: center;
   gap: 9px;
   padding: 12px;
@@ -1172,8 +1172,8 @@ a.posting-plan-link:hover { text-decoration: underline; }
 #board-modal #board-task-title { grid-column: 1; }
 #board-modal #board-task-owner { grid-column: 2; }
 #board-modal #board-task-due { grid-column: 3; }
-#board-modal #board-task-category { grid-column: 4; }
 #board-modal .board-task-form .approval-toggle {
+  grid-column: 4;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1185,10 +1185,10 @@ a.posting-plan-link:hover { text-decoration: underline; }
   white-space: nowrap;
 }
 #board-modal #board-task-form .approval-toggle input { width: auto; margin: 0; accent-color: var(--accent); }
-#board-modal #board-task-approver-user { grid-column: 1 / 3; }
-#board-modal #board-task-approver { grid-column: 3 / 5; }
+#board-modal #board-task-approver-user { grid-column: 1 / 3; grid-row: 2; }
+#board-modal #board-task-approver { grid-column: 3 / 5; grid-row: 2; }
 #board-modal #board-task-form > button[type="submit"] {
-  grid-column: 6;
+  grid-column: 5;
   grid-row: 1;
   min-height: 42px;
   padding-inline: 17px;
@@ -1222,16 +1222,26 @@ a.posting-plan-link:hover { text-decoration: underline; }
 #board-modal .brand-tabs { gap: 8px; margin: 2px 0 0; }
 #board-modal .brand-tab { padding: 10px 14px; }
 #board-modal .brand-tab.active { font-weight: 700; }
+#board-modal .brand-tab .count-badge {
+  display: inline-grid;
+  flex: 0 0 22px;
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+  margin: 0 0 0 7px;
+  padding: 0;
+  place-items: center;
+  border-radius: 999px;
+}
 
 @media (max-width: 1180px) {
   #board-modal .board-task-form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   #board-modal #board-task-title { grid-column: 1 / 3; }
   #board-modal #board-task-owner { grid-column: 3; }
   #board-modal #board-task-due { grid-column: 1; }
-  #board-modal #board-task-category { grid-column: 2; }
   #board-modal .board-task-form .approval-toggle { grid-column: 3; justify-content: flex-start; }
-  #board-modal #board-task-approver-user { grid-column: 1 / 3; }
-  #board-modal #board-task-approver { grid-column: 3; }
+  #board-modal #board-task-approver-user { grid-column: 1 / 3; grid-row: auto; }
+  #board-modal #board-task-approver { grid-column: 3; grid-row: auto; }
   #board-modal #board-task-form > button[type="submit"] { grid-column: 3; grid-row: auto; }
 }
 @media (max-width: 760px) {
@@ -1239,13 +1249,13 @@ a.posting-plan-link:hover { text-decoration: underline; }
   #board-modal .board-edit-fields .logo-upload-field { grid-column: auto; }
   #board-modal .board-task-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #board-modal #board-task-title,
-  #board-modal #board-task-approver-user { grid-column: 1 / -1; }
+  #board-modal #board-task-approver-user { grid-column: 1 / -1; grid-row: auto; }
   #board-modal #board-task-owner,
   #board-modal #board-task-due,
-  #board-modal #board-task-category,
   #board-modal .board-task-form .approval-toggle,
   #board-modal #board-task-approver,
   #board-modal #board-task-form > button[type="submit"] { grid-column: auto; }
+  #board-modal #board-task-approver { grid-row: auto; }
   #board-modal #board-task-form > button[type="submit"] { grid-row: auto; }
   #board-modal .brand-side-panels { grid-template-columns: minmax(0, 1fr); }
 }
@@ -1256,7 +1266,6 @@ a.posting-plan-link:hover { text-decoration: underline; }
   #board-modal #board-task-title,
   #board-modal #board-task-owner,
   #board-modal #board-task-due,
-  #board-modal #board-task-category,
   #board-modal .board-task-form .approval-toggle,
   #board-modal #board-task-approver-user,
   #board-modal #board-task-approver,
@@ -1288,6 +1297,11 @@ a.posting-plan-link:hover { text-decoration: underline; }
 .international-day-list, .workflow-request-list { display: grid; gap: .7rem; }
 .international-day-card, .workflow-request-card { padding: .9rem 1rem; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
 .international-day-card h3, .workflow-request-card h3 { margin: 0 0 .35rem; }
+.international-month-group { display: grid; gap: .65rem; margin-top: 1.1rem; }
+.international-month-heading { display: flex; align-items: baseline; justify-content: space-between; gap: .75rem; padding: 0 .15rem; }
+.international-month-heading h3 { margin: 0; font-size: 1.05rem; }
+.international-month-heading span { color: var(--muted); font-size: .82rem; }
+.international-month-group .international-days-list { display: grid; gap: .7rem; }
 .international-day-meta { display: flex; flex-wrap: wrap; gap: .4rem .8rem; color: var(--muted); font-size: .82rem; }
 .workflow-request-form { display: grid; gap: .75rem; margin: 0 0 1rem; }
 .workflow-request-form .form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }

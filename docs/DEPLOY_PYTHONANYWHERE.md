@@ -145,12 +145,18 @@ Save the WSGI file, then click **Reload** in the Web tab.
 5. **Publishing Plan** works as a standalone dashboard. Super admins can add,
    edit, and remove brands and manage deadlines, sale status, reviewers, and
    requests directly in the dashboard; no Google Sheet is required. Other users
-   can view and filter the tracker but cannot change it. Existing installations
-   can optionally sync the public Google Sheet from **Settings & Integrations**
-   to seed the tracker; dashboard edits take priority and removals stay hidden
-   after later syncs. Data is stored in `data/cos.db`, so keep the existing
-   production database when deploying code updates. The dashboard is a planning
-   tool, not automatic social-media publishing.
+   can view and filter the tracker but cannot change it. When a sheet is
+   connected, use **Sync sheet changes** to pull sheet edits into the dashboard;
+   dashboard edits are written back to the Google Sheet. If both sides changed
+   the same field, both values are retained until a super admin selects **Use
+   Sheet** or **Use Dashboard** in the conflict review. Pulls are manual rather
+   than a background job, which is safer for PythonAnywhere WSGI workers.
+   Dashboard-to-sheet writes use the acting super admin's Google connection and
+   require the Google Sheets edit scope. Existing Google connections must
+   reconnect and approve the additional scope before edits can write to Sheets.
+   Data is stored in `data/cos.db`, so keep the existing production database
+   when deploying code updates. The dashboard is a planning tool, not automatic
+   social-media publishing.
 6. Slack requires each user to authorize their own connection from **Team
    Chat** after the app is configured. Slack redirects the browser back to the
    app, but the app server must also reach `slack.com` to exchange the OAuth
@@ -165,10 +171,44 @@ Save the WSGI file, then click **Reload** in the Web tab.
    After access is available, check the Slack status in **Team Chat** and
    reconnect if the saved token cannot be decrypted; restoring the original
    `AUTH_SECRET` also restores access to tokens encrypted with that secret.
-7. International Days uses the official United Nations observance listing at
-   `www.un.org`. PythonAnywhere may block outbound requests to that host; if
-   refresh fails, the dashboard reports the error and keeps the previously
-   stored events. No event list is bundled or substituted.
+7. **Brand Manual** is a link to the configured Google Doc; the app does not
+   copy or invent its content. Super admins can refresh its actual tab metadata
+   to provide brand-specific document links. That refresh requires the
+   super admin's Google Drive read-only connection.
+   If Google connection logs show `OSError` with no HTTP status, the server
+   could not complete its outbound request; this alone does not mean the saved
+   token is invalid. From a PythonAnywhere Bash console, check whether the
+   Google endpoints are reachable:
+
+   ```bash
+   for url in \
+     'https://oauth2.googleapis.com/token' \
+     'https://gmail.googleapis.com/gmail/v1/users/me/profile' \
+     'https://www.googleapis.com/drive/v3/about?fields=user'; do
+     curl -sS -o /dev/null --connect-timeout 10 \
+       -w '%{http_code} %{url_effective}\n' "$url" || echo "request failed: $url"
+   done
+   ```
+
+   An HTTP response (including `400` or `401` from unauthenticated checks)
+   confirms the host reached Google; it does not verify OAuth credentials.
+   If curl also reports a connection/DNS/write error, check PythonAnywhere
+   outbound networking or ask its support team to verify access to those Google
+   API hosts before reconnecting the account. A `401` or `403` in the
+   application logs instead points to expired credentials or missing
+   permissions.
+8. **International Days** refreshes daily from Days Of The Year and the
+   official United Nations observance calendar. Events include a category,
+   source, date, and description, and upcoming events are grouped by month.
+   The daily schedule and two-day reminders use `Asia/Karachi`. PythonAnywhere
+   may block outbound requests to either host; a failed source keeps its
+   previously stored events, and the dashboard reports manual refresh errors.
+   The sources do not guarantee every observance worldwide, and no fabricated
+   event list is substituted.
+9. Brand-board SOP checklist items and their checked state are stored in the
+   production SQLite database. Checklist progress is shared across employees;
+   super admins manage the steps, while users with brand access can mark them
+   complete or incomplete.
 
 ## 7. Sessions, notifications, and workspace cleanup
 
@@ -178,34 +218,43 @@ the app stores a signed session cookie, not the user's password. Existing
 PythonAnywhere `.env` if it is set to a shorter duration. Sign out on shared
 devices.
 
-Notifications refresh every 10 seconds across workspace pages while the user is
-signed in and has the workspace open. Task reminders appear as brief,
-non-blocking in-app toasts and remain in the persistent notification center
-until read, archived, or resolved. Reminder toasts are deduplicated across tabs.
+Notifications refresh every 10 seconds across workspace and admin pages while
+the user is signed in and has the page open. Unread notifications appear as
+brief, non-blocking in-app banners and remain in the persistent notification
+center until read, archived, or resolved. Banner delivery is deduplicated across
+tabs and the unread count remains visible. For devices with an enabled Web Push
+subscription, background delivery is queued durably and retried with bounded
+backoff; unread items already present when a device subscribes are queued too.
+Slack unread messages are checked in the background every five minutes for each
+connected account and are delivered through the same notification center and
+Web Push queue. The open page reads the latest cached results instead of
+starting its own Slack API scan. PythonAnywhere must be able to reach
+`slack.com` for these checks; free-account outbound restrictions can prevent
+Slack messages from being detected.
+If the login API itself takes more than two seconds, application logs report
+the request time split between the SQLite user lookup and password verification;
+the log does not include the username or password.
+The app uses short-lived in-memory caching for ordinary GET requests, clears it
+after changes, and excludes live notification, attendance, time, and integration
+status data. It renders a selected page before loading unrelated dashboard data.
+Notifications use bounded polling rather than a permanently open event stream,
+so they do not hold a PythonAnywhere WSGI worker open.
 In-app polling stops after sign-out or when the workspace is closed; configured
 PWA push can still deliver background system alerts on supported devices, but
 delivery is best-effort as described below.
 
-The workspace is installable as a PWA. To enable background system alerts,
-generate one stable VAPID key pair in the existing `data/` directory:
+The workspace is installable as a PWA. On first startup, if no VAPID settings
+are supplied, the app automatically creates a P-256 private key at
+`data/webpush-vapid-private.pem` with owner-only permissions and derives its
+public key. It uses `PUBLIC_BASE_URL` as the VAPID subject. The key stays in the
+persistent `data/` directory and is not included in the update ZIP. Keep that
+file with your production data and do not replace it after devices subscribe.
+If you set any `WEB_PUSH_VAPID_*` values manually, set all three.
 
-```bash
-openssl ecparam -name prime256v1 -genkey -noout -out /home/<username>/TSL/data/webpush-vapid-private.pem
-chmod 600 /home/<username>/TSL/data/webpush-vapid-private.pem
-openssl ec -in /home/<username>/TSL/data/webpush-vapid-private.pem -pubout -outform DER | tail -c 65 | openssl base64 -A | tr '+/' '-_' | tr -d '='
-```
-
-Copy the final command's output into `WEB_PUSH_VAPID_PUBLIC_KEY` in `.env`, and
-set:
-
-```env
-WEB_PUSH_VAPID_PRIVATE_KEY=/home/<username>/TSL/data/webpush-vapid-private.pem
-WEB_PUSH_VAPID_SUBJECT=mailto:your-admin-email@example.com
-```
-
-Keep the private key out of the ZIP and do not change it after users subscribe.
-Reload the app, install it from a supported HTTPS browser, sign in, open the
-notification bell, and choose **Enable system notifications** on each device.
+After reloading the app, install it from a supported HTTPS browser, sign in,
+open the notification bell, and choose **Enable system notifications** on each
+device. Browser permission is required; the app cannot grant OS permission
+silently.
 Push is best-effort: browser/OS permission, battery settings, and PythonAnywhere
 outbound allowlisting can delay or block it. The persistent notification center
 and unread count remain the source of truth; push delivery is not a guarantee.

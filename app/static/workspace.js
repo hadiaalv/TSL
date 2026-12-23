@@ -48,6 +48,12 @@
   const initials = (name) => String(name || "?").trim().split(/\s+/).map((p) => p[0]).slice(0, 2).join("").toUpperCase();
   const today = () => new Date().toISOString().slice(0, 10);
   const fmtDate = (value) => (value ? String(value).slice(0, 10) : "");
+  const karachiDate = () => new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Karachi",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
   const json = (method, body) => ({ method, body: JSON.stringify(body || {}) });
 
   function deptChip(id, name, color) {
@@ -106,22 +112,21 @@
     $$(".sa-only").forEach((el) => el.classList.toggle("hidden", !state.isSA));
     $$(".admin-only").forEach((el) => el.classList.toggle("hidden", !state.canManageTasks));
     document.body.classList.toggle("not-sa", !state.isSA);
-    await loadDepartments();
-    refreshCounts();
-    try {
-      state.members = await api("/api/team/members");
-    } catch { state.members = []; }
-    try {
-      state.businesses = await api("/api/businesses");
-    } catch (error) {
-      state.businesses = [];
-      toast(`Could not load brands: ${error.message}`);
+    const results = await Promise.allSettled([
+      loadDepartments(),
+      api("/api/team/members"),
+      refreshBusinesses(),
+      api("/api/events?include_past=true&limit=250"),
+      refreshCounts(),
+    ]);
+    state.members = results[1].status === "fulfilled" ? results[1].value : [];
+    state.businesses = results[2].status === "fulfilled" ? results[2].value : [];
+    state.events = results[3].status === "fulfilled" ? results[3].value : [];
+    if (results[2].status === "rejected") {
+      toast(`Could not load brands: ${results[2].reason.message}`);
     }
-    try {
-      state.events = await api("/api/events?include_past=true&limit=250");
-    } catch (error) {
-      state.events = [];
-      toast(`Could not load events for task filters: ${error.message}`);
+    if (results[3].status === "rejected") {
+      toast(`Could not load events for task filters: ${results[3].reason.message}`);
     }
     if (state.route) onRoute(state.route);
   }
@@ -162,6 +167,9 @@
     else if (route.view === "reports") renderReports().catch((e) => toast(e.message));
     else if (route.view === "brand-manual") renderBrandManual().catch((e) => toast(e.message));
     else if (route.view === "requests") renderRequests().catch((e) => toast(e.message));
+    else if (route.view === "calendar" && route.tab === "international-days") {
+      selectCalendarTab(route.tab, route.eventId);
+    }
     else if (route.view === "calendar" && state.calendarTab === "international-days") {
       renderInternationalDays().catch((e) => toast(e.message));
     }
@@ -172,7 +180,7 @@
     }
   }
 
-  function selectCalendarTab(tab) {
+  function selectCalendarTab(tab, eventId = "") {
     state.calendarTab = tab === "international-days" ? tab : "events";
     $$("[data-calendar-tab]").forEach((button) => {
       const active = button.dataset.calendarTab === state.calendarTab;
@@ -182,7 +190,14 @@
     $("#calendar-events-tab")?.classList.toggle("hidden", state.calendarTab !== "events");
     $("#international-days-tab")?.classList.toggle("hidden", state.calendarTab !== "international-days");
     if (state.calendarTab === "international-days" && state.route?.view === "calendar") {
-      renderInternationalDays().catch((error) => toast(error.message));
+      renderInternationalDays().then(() => {
+        if (eventId) {
+          document.getElementById(`international-day-${eventId}`)?.scrollIntoView({
+            behavior: "smooth",
+            block: "center",
+          });
+        }
+      }).catch((error) => toast(error.message));
     }
   }
   $$("[data-calendar-tab]").forEach((button) => {
@@ -226,6 +241,9 @@
     const canRequestTask = !state.canManageTasks
       && state.departmentIds.length > 0
       && (!isDept || state.departmentIds.includes(route.departmentId));
+    const canRecordVerbal = isDept
+      && ["operator", "admin"].includes(state.me?.role)
+      && state.departmentIds.includes(route.departmentId);
     const f = state.filters;
     const chips = Object.entries(SCOPES).map(([k, label]) =>
       `<a href="#tasks/${k}" class="ws-chip${route.scope === k ? " active" : ""}">${esc(label)}</a>`).join("");
@@ -236,10 +254,14 @@
           <h2>${esc(isDept ? (dept?.name || "Department") : SCOPES[route.scope] || "Tasks")}</h2>
           ${dept?.description ? `<p class="muted">${esc(dept.description)}</p>` : ""}
         </div>
-        ${state.canManageTasks && (!isDept || canManageDepartment(route.departmentId))
-          ? `<button type="button" class="primary-action" id="ws-new-task">+ New task</button>`
-          : canRequestTask ? `<button type="button" class="primary-action" id="ws-new-task">+ Request a task</button>` : ""}
+        <div class="widget-actions">
+          ${state.canManageTasks && (!isDept || canManageDepartment(route.departmentId))
+            ? `<button type="button" class="primary-action" id="ws-new-task">+ New task</button>`
+            : canRequestTask ? `<button type="button" class="primary-action" id="ws-new-task">+ Request a task</button>` : ""}
+          ${canRecordVerbal ? `<button type="button" class="ghost" id="dept-verbal-open">+ Record verbal task</button>` : ""}
+        </div>
       </div>
+      ${canRecordVerbal ? verbalAssignmentDialog(dept) : ""}
       <div class="ws-chips">${chips}</div>
       <div class="ws-filters">
         <input type="search" id="ws-text" placeholder="Filter by title…" value="${esc(f.text)}" aria-label="Filter by title" />
@@ -255,6 +277,7 @@
       </div>
       <div id="ws-board" class="ws-board" aria-live="polite"><p class="muted">Loading tasks…</p></div>`;
     $("#ws-new-task")?.addEventListener("click", () => openTask(null, { department_id: isDept ? route.departmentId : "" }));
+    if (canRecordVerbal) bindVerbalAssignmentDialog(root, route.departmentId);
     $("#ws-text").addEventListener("input", (e) => { state.filters.text = e.target.value; paintBoard(); });
     ["ws-business:business", "ws-event:event", "ws-dept:department", "ws-assignee:assignee"].forEach((pair) => {
       const [id, key] = pair.split(":");
@@ -274,6 +297,65 @@
       paintBoard();
     } catch (error) {
       $("#ws-board").innerHTML = `<p class="form-error">${esc(error.message)}</p>`;
+    }
+
+    function verbalAssignmentDialog(department) {
+      return `<dialog id="dept-verbal-dialog" class="master-plan-editor">
+        <form id="dept-verbal-form" class="master-plan-editor-form">
+          <div class="master-plan-editor-heading">
+            <div><span class="eyebrow">${esc(department?.name || "Department")}</span><h2>Verbal Task Assignment</h2></div>
+            <button type="button" class="master-plan-editor-close" data-verbal-close aria-label="Close">×</button>
+          </div>
+          <p class="muted">Submit verbally assigned work for the department lead or designated manager to approve.</p>
+          <label>Task title<input name="title" maxlength="300" required /></label>
+          <label>Description<textarea name="description" rows="3" maxlength="5000" required></textarea></label>
+          <label>Brand<select name="business_id" required><option value="">Choose brand</option>${state.businesses.map((item) => `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("")}</select></label>
+          <input type="hidden" name="department_id" value="${esc(department?.id || "")}" />
+          <label>Person who verbally assigned it<input name="verbally_assigned_by" maxlength="160" required /></label>
+          <label>Intended assignee<select name="intended_assignee_id" required><option value="">Loading department members…</option></select></label>
+          <label>Received date<input name="received_date" type="date" value="${today()}" required /></label>
+          <label>Due date<input name="due_date" type="date" /></label>
+          <label>Priority<select name="priority"><option value="P0">Critical</option><option value="P1">High</option><option value="P2" selected>Medium</option><option value="P3">Low</option></select></label>
+          <label>Notes<textarea name="notes" rows="2" maxlength="2000"></textarea></label>
+          <p class="form-error hidden" data-verbal-error role="alert"></p>
+          <div class="master-plan-editor-actions"><button type="button" class="ghost" data-verbal-close>Cancel</button><button type="submit" class="primary">Submit for approval</button></div>
+        </form>
+      </dialog>`;
+    }
+
+    function bindVerbalAssignmentDialog(root, departmentId) {
+      const dialog = root.querySelector("#dept-verbal-dialog");
+      const form = root.querySelector("#dept-verbal-form");
+      const assignee = form?.elements.intended_assignee_id;
+      root.querySelector("#dept-verbal-open")?.addEventListener("click", () => dialog.showModal());
+      root.querySelectorAll("[data-verbal-close]").forEach((button) => {
+        button.addEventListener("click", () => dialog.close());
+      });
+      api(`/api/departments/${encodeURIComponent(departmentId)}/members`)
+        .then((members) => {
+          assignee.innerHTML = `<option value="">Choose intended assignee</option>${members.filter((member) => member.status === "active").map((member) => `<option value="${esc(member.id)}">${esc(member.display_name || member.username)}</option>`).join("")}`;
+        })
+        .catch((error) => {
+          assignee.innerHTML = `<option value="">Could not load members</option>`;
+          toast(`Could not load department members: ${error.message}`);
+        });
+      form?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const error = form.querySelector("[data-verbal-error]");
+        error.classList.add("hidden");
+        const payload = Object.fromEntries(new FormData(form).entries());
+        payload.due_date = payload.due_date || null;
+        try {
+          await api("/api/verbal-task-requests", json("POST", payload));
+          dialog.close();
+          form.reset();
+          toast("Verbal task request submitted to its assigned approver.");
+          window.refreshNotifications?.();
+        } catch (err) {
+          error.textContent = err.message;
+          error.classList.remove("hidden");
+        }
+      });
     }
   }
 
@@ -582,6 +664,15 @@
         const fd = new FormData(form);
         Object.assign(view, { title: fd.get("title"), description: fd.get("description"), status: fd.get("status"), deadline: fd.get("deadline") });
       };
+      let checklistSaveQueue = Promise.resolve();
+      const persistChecklist = (reload = false) => {
+        const checklist = draft.checklist.map((item) => ({ ...item }));
+        checklistSaveQueue = checklistSaveQueue.then(
+          () => persist({ checklist }, reload),
+          () => persist({ checklist }, reload),
+        );
+        return checklistSaveQueue;
+      };
       const persist = async (patch, reload = false) => {
         const errorEl = $("#drawer-error");
         if (errorEl) errorEl.textContent = "";
@@ -725,11 +816,11 @@
       autosave("priority", (v) => ({ priority: v }));
       form.querySelectorAll("[data-check]").forEach((box) => box.addEventListener("change", () => {
         draft.checklist[Number(box.dataset.check)].done = box.checked;
-        if (task) persist({ checklist: draft.checklist });
+        if (task) persistChecklist();
       }));
       form.querySelectorAll("[data-del-check]").forEach((b) => b.addEventListener("click", () => {
         syncView(); draft.checklist.splice(Number(b.dataset.delCheck), 1);
-        if (task) persist({ checklist: draft.checklist }, true); else paint();
+        if (task) persistChecklist(true); else paint();
       }));
       form.querySelectorAll("[data-del-link]").forEach((b) => b.addEventListener("click", () => {
         syncView(); draft.links.splice(Number(b.dataset.delLink), 1);
@@ -739,7 +830,7 @@
         const text = $("#check-new").value.trim();
         if (!text) return;
         syncView(); draft.checklist.push({ text, done: false });
-        if (task) persist({ checklist: draft.checklist }, true); else paint();
+        if (task) persistChecklist(true); else paint();
       });
       $("#link-add")?.addEventListener("click", () => {
         const url = $("#link-url").value.trim();
@@ -1054,42 +1145,29 @@
     const status = $("#brand-manual-sync-status");
     const sync = $("#brand-manual-sync");
     if (!content || !status) return;
-    content.innerHTML = `<p class="muted">Loading the synchronized document…</p>`;
     try {
       const manual = await api("/api/brand-manual");
       $("#brand-manual-title").textContent = manual.title || "Brand Manual";
       status.textContent = manual.synced_at
-        ? `Last refreshed ${formatTimestamp(manual.synced_at)}${manual.synced_by ? ` by ${manual.synced_by}` : ""}.`
-        : "No synchronized copy is available yet. A super admin can refresh it from the connected Google account.";
-      content.innerHTML = manual.content
-        ? `<pre class="brand-manual-text">${esc(manual.content)}</pre>`
-        : `<div class="empty-state"><strong>Document content is not available in the dashboard yet.</strong><p>Connect an authorized Google account and refresh the document. No content has been invented or cached.</p></div>`;
-      if (manual.source_url) {
-        const source = document.createElement("a");
-        source.href = manual.source_url;
-        source.target = "_blank";
-        source.rel = "noopener noreferrer";
-        source.textContent = "Open source document";
-        source.className = "text-link brand-manual-source";
-        content.prepend(source);
-      }
+        ? `Brand tab links refreshed ${formatTimestamp(manual.synced_at)}. Document content stays in Google Docs.`
+        : "Open the live Google Doc below. A super admin can refresh per-brand tab links.";
+      $("#brand-manual-open").href = manual.source_url;
       sync?.addEventListener("click", async () => {
         sync.disabled = true;
-        status.textContent = "Refreshing from Google Docs…";
+        status.textContent = "Refreshing brand tab links from Google Docs…";
         try {
-          await api("/api/brand-manual/sync", json("POST", {}));
-          toast("Brand Manual refreshed from Google Docs.");
+          const result = await api("/api/brand-manual/sync", json("POST", {}));
+          toast(`Brand tabs refreshed · ${result.tabs_synced} tabs found.`);
           await renderBrandManual();
         } catch (error) {
-          status.textContent = `Could not refresh the Brand Manual: ${error.message}`;
-          toast(`Could not refresh the Brand Manual: ${error.message}`);
+          status.textContent = `Could not refresh brand tabs: ${error.message}`;
+          toast(`Could not refresh brand tabs: ${error.message}`);
         } finally {
           sync.disabled = false;
         }
       }, { once: true });
     } catch (error) {
-      status.textContent = `Could not load the synchronized document: ${error.message}`;
-      content.innerHTML = `<p class="form-error">${esc(error.message)}</p>`;
+      status.textContent = `Could not load the Brand Manual link: ${error.message}`;
     }
   }
 
@@ -1129,41 +1207,60 @@
       .map((day) => day.updated_at)
       .sort()
       .pop();
-    const cards = days.map((day) => `
-      <article class="international-day-card">
-        <div class="international-day-date"><strong>${esc(fmtDate(day.event_date))}</strong><span>${day.days_remaining === 0 ? "Today" : `${day.days_remaining} days remaining`}</span></div>
-        <div class="international-day-details">
-          <div class="international-day-heading"><h3>${esc(day.title)}</h3>${day.is_manual ? `<span class="master-plan-source-tag">Manual</span>` : ""}</div>
-          <p>${esc(day.description || "No description provided by the source.")}</p>
-          <div class="international-day-links">
-            ${(day.business_names || []).map((name) => `<span class="brand-chip">${esc(name)}</span>`).join("")}
-            ${(day.plan_brand_names || []).map((name) => `<span class="master-plan-event-tag">${esc(name)}</span>`).join("")}
-            ${(day.campaign_event_ids || []).map((id) => {
-              const event = events.find((item) => item.id === id);
-              return event ? `<span class="master-plan-event-tag">${esc(event.title)}</span>` : "";
-            }).join("")}
-            ${(day.task_ids || []).map((id) => `<button type="button" class="text-link mini" data-open-task="${esc(id)}">Linked task</button>`).join("")}
+    const groupedDays = new Map();
+    const monthFormatter = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
+    days.forEach((day) => {
+      const monthKey = day.event_date.slice(0, 7);
+      if (!groupedDays.has(monthKey)) {
+        groupedDays.set(monthKey, {
+          title: monthFormatter.format(new Date(`${monthKey}-01T12:00:00`)),
+          days: [],
+        });
+      }
+      groupedDays.get(monthKey).days.push(day);
+    });
+    const monthSections = [...groupedDays.values()].map((month) => {
+      const cards = month.days.map((day) => `
+        <article class="international-day-card" id="international-day-${esc(day.id)}">
+          <div class="international-day-date"><strong>${esc(fmtDate(day.event_date))}</strong><span>${day.days_remaining === 0 ? "Today" : `${day.days_remaining} days remaining`}</span></div>
+          <div class="international-day-details">
+            <div class="international-day-heading"><h3>${esc(day.title)}</h3><span class="master-plan-source-tag">${esc(day.category || "Observance")}</span>${day.is_manual ? `<span class="master-plan-source-tag">Manual</span>` : ""}</div>
+            <p>${esc(day.description || "No description provided by the source.")}</p>
+            <div class="international-day-links">
+              ${(day.business_names || []).map((name) => `<span class="brand-chip">${esc(name)}</span>`).join("")}
+              ${(day.plan_brand_names || []).map((name) => `<span class="master-plan-event-tag">${esc(name)}</span>`).join("")}
+              ${(day.campaign_event_ids || []).map((id) => {
+                const event = events.find((item) => item.id === id);
+                return event ? `<span class="master-plan-event-tag">${esc(event.title)}</span>` : "";
+              }).join("")}
+              ${(day.task_ids || []).map((id) => `<button type="button" class="text-link mini" data-open-task="${esc(id)}">Linked task</button>`).join("")}
+            </div>
+            <div class="international-day-meta"><span>Source: ${esc(day.source_name || "Unknown")}</span><span>Reminder: 2 days before</span>
+              ${day.source_url ? `<a href="${esc(day.source_url)}" target="_blank" rel="noopener noreferrer">Source details</a>` : ""}</div>
           </div>
-          <div class="international-day-meta"><span>Source: ${esc(day.source_name || "Unknown")}</span>
-            ${day.source_url ? `<a href="${esc(day.source_url)}" target="_blank" rel="noopener noreferrer">Source details</a>` : ""}</div>
-        </div>
-        ${canEdit && day.is_manual ? `<div class="international-day-actions"><button type="button" class="ghost mini" data-day-edit="${esc(JSON.stringify(day))}">Edit</button><button type="button" class="ghost mini" data-day-delete="${esc(day.id)}">Delete</button></div>` : ""}
-      </article>`).join("");
+          ${canEdit && day.is_manual ? `<div class="international-day-actions"><button type="button" class="ghost mini" data-day-edit="${esc(JSON.stringify(day))}">Edit</button><button type="button" class="ghost mini" data-day-delete="${esc(day.id)}">Delete</button></div>` : ""}
+        </article>`).join("");
+      return `<section class="international-month-group">
+        <header class="international-month-heading"><h3>${esc(month.title)}</h3><span>${month.days.length} event${month.days.length === 1 ? "" : "s"}</span></header>
+        <div class="international-days-list">${cards}</div>
+      </section>`;
+    }).join("");
     root.innerHTML = `
       <div class="ws-head">
-        <div><span class="eyebrow">Official observances</span><h2>International Days</h2>
-          <p class="muted">${newestSync ? `Source last refreshed ${esc(formatTimestamp(newestSync))}.` : "Refresh the official United Nations list to load upcoming observances."} Reminders are sent two days before each date.</p></div>
+        <div><span class="eyebrow">Popular observances &amp; national days</span><h2>International Days</h2>
+          <p class="muted">${newestSync ? `Source last refreshed ${esc(formatTimestamp(newestSync))}.` : "Refresh the calendar source to load upcoming observances."} All upcoming events are grouped by month; reminders are sent two days before each date.</p></div>
         <div class="widget-actions">
-          ${canEdit ? `<button type="button" class="ghost" id="international-days-sync">Refresh official list</button><button type="button" class="primary-action" id="international-day-add">+ Add event</button>` : ""}
+          ${canEdit ? `<button type="button" class="ghost" id="international-days-sync">Refresh observances</button><button type="button" class="primary-action" id="international-day-add">+ Add event</button>` : ""}
         </div>
       </div>
       <div id="international-days-status" class="muted" role="status" aria-live="polite"></div>
-      <div class="international-days-list">${cards || `<p class="empty-state">No upcoming international days are stored. ${canEdit ? "Refresh the official list or add an event manually." : "Ask a task manager to refresh the official list."}</p>`}</div>
+      ${monthSections || `<p class="empty-state">No upcoming international days are stored. ${canEdit ? "Refresh the official list or add an event manually." : "Ask a task manager to refresh the official list."}</p>`}
       ${canEdit ? `<dialog id="international-day-editor" class="master-plan-editor">
         <form id="international-day-form" class="master-plan-editor-form">
           <div class="master-plan-editor-heading"><div><span class="eyebrow">Events</span><h2 id="international-day-editor-title">Add international day</h2></div><button type="button" class="master-plan-editor-close" id="international-day-close" aria-label="Close">×</button></div>
           <label>Event name<input name="title" maxlength="180" required /></label>
           <label>Date<input name="event_date" type="date" required /></label>
+          <label>Category<input name="category" maxlength="80" required /></label>
           <label>Description<textarea name="description" rows="3" maxlength="5000"></textarea></label>
           <label>Source URL<input name="source_url" type="url" maxlength="1000" placeholder="https://…" /></label>
           <fieldset class="publishing-event-brands"><legend>Brands</legend><div class="publishing-event-checks">
@@ -1187,10 +1284,10 @@
     const syncButton = $("#international-days-sync");
     syncButton?.addEventListener("click", async () => {
       syncButton.disabled = true;
-      status.textContent = "Fetching upcoming observances from the United Nations…";
+      status.textContent = "Fetching upcoming national and international observances…";
       try {
         const result = await api("/api/international-days/sync", json("POST", {}));
-        toast(`Official list refreshed · ${result.total} observances found.`);
+        toast(`Observances refreshed · ${result.total} events found.`);
         await renderInternationalDays();
       } catch (error) {
         status.textContent = `Could not refresh the official source: ${error.message}`;
@@ -1206,7 +1303,8 @@
       editingDayId = day?.id || "";
       form.reset();
       form.elements.title.value = day?.title || "";
-      form.elements.event_date.value = day?.event_date || new Date().toISOString().slice(0, 10);
+      form.elements.event_date.value = day?.event_date || karachiDate();
+      form.elements.category.value = day?.category || "Observance";
       form.elements.description.value = day?.description || "";
       form.elements.source_url.value = day?.source_url || "";
       [
@@ -1274,31 +1372,12 @@
     ]);
     const verbalRows = verbalResult.status === "fulfilled" ? verbalResult.value : [];
     const dueRows = dueResult.status === "fulfilled" ? dueResult.value : [];
-    const leadIds = new Set(state.departments.filter((department) => department.lead_user_id === state.me?.id).map((department) => department.id));
-    const canReviewVerbal = (row) => state.isSA
-      || (state.canManageTasks && state.departmentIds.includes(row.department_id))
-      || leadIds.has(row.department_id);
+    const canReviewVerbal = (row) => row.assigned_approver_user_id === state.me?.id;
     const statusLabel = (value) => value[0].toUpperCase() + value.slice(1);
     root.innerHTML = `
       <div class="ws-head"><div><span class="eyebrow">Requests and decisions</span><h2>Task Requests</h2></div></div>
       ${verbalResult.status === "rejected" ? `<p class="form-error">Could not load verbal task requests: ${esc(verbalResult.reason.message)}</p>` : ""}
       ${dueResult.status === "rejected" ? `<p class="form-error">Could not load due-date requests: ${esc(dueResult.reason.message)}</p>` : ""}
-      ${state.me?.role === "operator" ? `<section class="request-form-card"><h3>Verbal Task Assignment</h3>
-        <p class="muted">Record work assigned verbally. A manager or department lead must approve it before it becomes a task.</p>
-        <form id="verbal-task-request-form" class="request-form">
-          <label>Task title<input name="title" maxlength="300" required /></label>
-          <label>Description<textarea name="description" rows="3" maxlength="5000" required></textarea></label>
-          <label>Brand<select name="business_id" required><option value="">Choose brand</option>${state.businesses.map((item) => `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("")}</select></label>
-          <label>Department<select name="department_id" required><option value="">Choose department</option>${state.departments.map((item) => `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("")}</select></label>
-          <label>Person who verbally assigned it<input name="verbally_assigned_by" maxlength="160" required /></label>
-          <label>Intended assignee<select name="intended_assignee_id" id="verbal-intended-assignee" required><option value="">Choose department first</option></select></label>
-          <label>Received date<input name="received_date" type="date" value="${today()}" required /></label>
-          <label>Due date<input name="due_date" type="date" /></label>
-          <label>Priority<select name="priority"><option value="P0">Critical</option><option value="P1">High</option><option value="P2" selected>Medium</option><option value="P3">Low</option></select></label>
-          <label>Notes<textarea name="notes" rows="2" maxlength="2000"></textarea></label>
-          <p id="verbal-request-error" class="form-error hidden" role="alert"></p>
-          <button type="submit" class="primary-action">Submit for approval</button>
-        </form></section>` : ""}
       <section class="request-section"><h3>Verbal task assignments</h3>
         <div class="request-list">${verbalRows.map((row) => `
           <article class="request-card">
@@ -1317,39 +1396,10 @@
             <header><div><h4>${esc(row.brand_name)} · ${esc(row.field_name.replace(/_iso$/, "").replace(/_/g, " "))}</h4><span class="muted">${esc(row.requester_name)} · ${esc(formatTimestamp(row.requested_at))}</span></div><span class="request-status status-${esc(row.status)}">${esc(statusLabel(row.status))}</span></header>
             <p><strong>${esc(row.previous_date)} → ${esc(row.new_date)}</strong></p><p>${esc(row.reason)}</p>
             ${row.status !== "pending" ? `<p class="request-decision-note">${esc(row.status)} ${row.approver_name ? `by ${esc(row.approver_name)}` : ""} · ${esc(formatTimestamp(row.decided_at))}${row.decision_reason ? ` · ${esc(row.decision_reason)}` : ""}</p>` : ""}
-            ${state.isSA && row.status === "pending" ? `<div class="request-decision"><label>Decision note<input type="text" maxlength="2000" data-due-reason="${esc(row.id)}" placeholder="Required if rejecting" /></label><button type="button" class="primary-action" data-due-decision="approve" data-id="${esc(row.id)}">Approve</button><button type="button" class="ghost" data-due-decision="reject" data-id="${esc(row.id)}">Reject</button></div>` : ""}
+            ${state.isSA && row.assigned_approver_user_id === state.me?.id && row.status === "pending" ? `<div class="request-decision"><label>Decision note<input type="text" maxlength="2000" data-due-reason="${esc(row.id)}" placeholder="Required if rejecting" /></label><button type="button" class="primary-action" data-due-decision="approve" data-id="${esc(row.id)}">Approve</button><button type="button" class="ghost" data-due-decision="reject" data-id="${esc(row.id)}">Reject</button></div>` : ""}
           </article>`).join("") || `<p class="empty-state">No due-date change requests.</p>`}</div>
       </section>` : ""}`;
 
-    const requestForm = $("#verbal-task-request-form");
-    requestForm?.elements.department_id.addEventListener("change", async (event) => {
-      const select = $("#verbal-intended-assignee");
-      select.innerHTML = `<option value="">Loading department members…</option>`;
-      try {
-        const members = await api(`/api/departments/${encodeURIComponent(event.target.value)}/members`);
-        select.innerHTML = `<option value="">Choose intended assignee</option>${members.filter((member) => member.status === "active").map((member) => `<option value="${esc(member.id)}">${esc(member.display_name || member.username)}</option>`).join("")}`;
-      } catch (error) {
-        select.innerHTML = `<option value="">Could not load members</option>`;
-        toast(`Could not load department members: ${error.message}`);
-      }
-    });
-    requestForm?.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const form = event.currentTarget;
-      const error = $("#verbal-request-error");
-      error.classList.add("hidden");
-      const payload = Object.fromEntries(new FormData(form).entries());
-      payload.due_date = payload.due_date || null;
-      try {
-        await api("/api/verbal-task-requests", json("POST", payload));
-        toast("Verbal task request submitted for approval.");
-        await renderRequests();
-        refreshNotifications();
-      } catch (err) {
-        error.textContent = err.message;
-        error.classList.remove("hidden");
-      }
-    });
     root.querySelectorAll("[data-open-task]").forEach((button) => button.addEventListener("click", () => openTask(button.dataset.openTask)));
     root.querySelectorAll("[data-verbal-decision]").forEach((button) => button.addEventListener("click", async () => {
       const id = button.dataset.id;
@@ -1419,6 +1469,17 @@
     };
     const canEditPlan = state.isSA;
     const canRequestDueDate = state.canManageTasks && !state.isSA;
+    const sheetConflicts = data.sheet_conflicts || [];
+    const conflictPanel = state.isSA && sheetConflicts.length
+      ? `<section class="publishing-conflicts"><div><span class="eyebrow">Needs review</span><h2>Sheet sync conflicts</h2><p class="muted">Both values are preserved. Choose which value should become the source of truth.</p></div>
+          <div class="publishing-conflict-list">${sheetConflicts.map((item) => `
+            <article class="publishing-conflict-card">
+              <div><strong>${esc(item.brand_name)} · ${esc(item.field_name.replace(/_iso$/, "").replace(/_/g, " "))}</strong>
+                <dl><div><dt>Google Sheet</dt><dd>${esc(item.sheet_value || "—")}</dd></div><div><dt>Dashboard</dt><dd>${esc(item.dashboard_value || "—")}</dd></div></dl>
+                <small class="muted">Detected ${esc(formatTimestamp(item.detected_at))}</small></div>
+              <div class="publishing-conflict-actions"><button type="button" class="ghost" data-sheet-conflict="${esc(item.id)}" data-choice="sheet">Use Sheet</button><button type="button" class="primary-action" data-sheet-conflict="${esc(item.id)}" data-choice="dashboard">Use Dashboard</button></div>
+            </article>`).join("")}</div></section>`
+      : "";
     const planEvents = data.events || [];
     const normPlanName = (value) => String(value || "").trim().toLocaleLowerCase().replace(/\s+/g, " ");
     const eventIdsByBrandKey = {};
@@ -1621,12 +1682,16 @@
       <header class="master-plan-page-heading">
         <div><span class="eyebrow">Planning dashboard</span><h1>Publishing Plan</h1>
           <p>Manage every brand, deadline, and request in one place.</p>
-          ${data.last_sheet_sync_at ? `<p class="muted">Publishing sheet last synced ${esc(formatTimestamp(data.last_sheet_sync_at))} — dashboard edits are kept as manual overrides and never overwrite sheet data.</p>` : `<p class="muted">No sheet sync yet — dashboard entries are stored locally until a sheet import runs.</p>`}</div>
+          ${data.last_sheet_sync_at
+            ? `<p class="muted">Two-way sync is enabled: sheet updates are pulled here, and dashboard edits are sent to Google Sheets. Conflicting edits are preserved for review.</p><p class="master-plan-sync-time">Last sheet sync · ${esc(formatTimestamp(data.last_sheet_sync_at))}</p>`
+            : `<p class="muted">Dashboard entries are saved locally. Sync the connected sheet to start two-way updates.</p>`}</div>
         ${canEditPlan ? `<div class="master-plan-heading-actions">
+          ${data.source_spreadsheet_id ? `<button type="button" id="publishing-plan-sync-sheet" class="ghost">Sync sheet changes</button>` : ""}
           <button type="button" id="publishing-events-manage" class="ghost">Manage events</button>
           <button type="button" id="master-plan-add" class="primary">Add brand</button>
         </div>` : ""}
       </header>
+      ${conflictPanel}
       ${canRequestDueDate ? `<section class="request-form-card publishing-due-request-form"><h2>Request a locked due-date change</h2>
         <p class="muted">A super admin must approve any change. Your reason is included in the audit history.</p>
         <form id="publishing-due-request-form" class="request-form">
@@ -1839,9 +1904,13 @@
         return;
       }
       try {
-        await api("/api/publishing-plan/brands", json("POST", payload));
+        const result = await api("/api/publishing-plan/brands", json("POST", payload));
         closeEditor();
-        toast("Brand saved.");
+        toast(result.sheet_conflicts?.length
+          ? "Brand saved locally; the conflicting values are preserved for review."
+          : data.source_spreadsheet_id
+            ? "Brand saved and synchronized with Google Sheets."
+            : "Brand saved.");
         await renderPublishingPlan();
       } catch (error) {
         errorBox.textContent = error.message;
@@ -1895,6 +1964,37 @@
         errorBox.textContent = error.message;
         errorBox.classList.remove("hidden");
       }
+    });
+    $("#publishing-plan-sync-sheet")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      button.textContent = "Syncing…";
+      try {
+        const result = await api("/api/google/sheets/import", json("POST", {}));
+        toast(`Sheet sync complete · ${result.master_plan_rows_synced} brands · ${result.plan_conflicts || 0} conflicts.`);
+        await renderPublishingPlan();
+      } catch (error) {
+        toast(`Could not sync sheet changes: ${error.message}`, "error");
+      } finally {
+        button.disabled = false;
+        button.textContent = "Sync sheet changes";
+      }
+    });
+    root.querySelectorAll("[data-sheet-conflict]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          await api(
+            `/api/publishing-plan/sync-conflicts/${encodeURIComponent(button.dataset.sheetConflict)}/resolve`,
+            json("POST", { choice: button.dataset.choice }),
+          );
+          toast(`Conflict resolved using the ${button.dataset.choice === "sheet" ? "sheet" : "dashboard"} value.`);
+          await renderPublishingPlan();
+        } catch (error) {
+          toast(`Could not resolve sync conflict: ${error.message}`, "error");
+          button.disabled = false;
+        }
+      });
     });
 
     // ── Publishing events ──

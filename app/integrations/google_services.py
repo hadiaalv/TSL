@@ -25,10 +25,12 @@ SCOPES = [
     "https://www.googleapis.com/auth/gmail.compose",
     "https://www.googleapis.com/auth/calendar.readonly",
     "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/spreadsheets",
 ]
 
 DRIVE_READ_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 GMAIL_DRAFT_SCOPE = "https://www.googleapis.com/auth/gmail.compose"
+SHEETS_EDIT_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 
 
 class GoogleConnectionError(RuntimeError):

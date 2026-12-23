@@ -319,10 +319,15 @@ _baseline: dict[str, str] = {}
 _unread_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 # (user_id, channel) -> (latest activity ts, fetched_at)
 _conv_activity: dict[tuple[str, str], tuple[float, float]] = {}
-UNREAD_TTL_SECONDS = 12
+UNREAD_TTL_SECONDS = 300
 UNREAD_MAX_CONVERSATIONS = 40
 ACTIVITY_TTL_SECONDS = 900
 ACTIVITY_MAX_FETCH = 150
+
+
+def unread_cached(user_id: str) -> dict[str, Any]:
+    cached = _unread_cache.get(user_id)
+    return cached[1].copy() if cached else {}
 
 
 def _touch_activity(user_id: str, channel: str, ts: Any) -> None:

@@ -7,9 +7,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261204-success-feedback1" />
-  <link rel="stylesheet" href="/static/admin.css?v=20261211-create-user-ui1" />
-  <link rel="stylesheet" href="/static/corporate.css?v=20261127-profile-settings1" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261216-admin-notifications1" />
+  <link rel="stylesheet" href="/static/admin.css?v=20261216-user-layout1" />
+  <link rel="stylesheet" href="/static/corporate.css?v=20261216-brand-checklists1" />
   <link rel="icon" type="image/png" href="/public/logo.png" />
   <link rel="apple-touch-icon" href="/public/logo.png" />
 </head>
@@ -45,12 +45,24 @@
           <p class="eyebrow" id="view-eyebrow">Control room</p>
           <h1 id="view-title">Overview</h1>
         </div>
-        <div class="admin-who">
-          <div class="who-meta">
-            <span class="who-label">Signed in</span>
-            <strong id="admin-user">…</strong>
+        <div class="admin-header-actions">
+          <div class="admin-notification-wrap">
+            <button type="button" class="admin-notification-toggle" id="admin-notification-toggle" aria-expanded="false" aria-controls="admin-notification-panel">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /></svg>
+              <span>Notifications</span><span id="admin-notification-badge" class="admin-notification-badge hidden">0</span>
+            </button>
+            <section id="admin-notification-panel" class="admin-notification-panel hidden" aria-label="Notifications">
+              <header><div><strong>Notifications</strong><span id="admin-notification-status">Latest updates for your account</span></div><button type="button" id="admin-notification-read-all">Mark all read</button></header>
+              <div id="admin-notification-list"></div>
+            </section>
           </div>
-          <button type="button" class="btn-logout" id="admin-logout">Log out</button>
+          <div class="admin-who">
+            <div class="who-meta">
+              <span class="who-label">Signed in</span>
+              <strong id="admin-user">…</strong>
+            </div>
+            <button type="button" class="btn-logout" id="admin-logout">Log out</button>
+          </div>
         </div>
       </header>
 
@@ -73,18 +85,25 @@
         <!-- Users -->
         <section id="view-users" class="view">
           <div class="split-users">
-            <article class="panel admin-panel">
-              <h2>Add a team member</h2>
-              <p class="muted">Create an individual sign-in for each employee. Passwords are never displayed after creation.</p>
+            <article class="panel admin-panel user-create-panel">
+              <div class="panel-head user-create-heading">
+                <div>
+                  <span class="eyebrow">Access control</span>
+                  <h2>Create a team account</h2>
+                  <p class="muted">Give each employee a secure, individual sign-in with the right level of access.</p>
+                </div>
+                <span class="secure-account-badge">Secure setup</span>
+              </div>
               <form id="create-form" class="create-grid">
-                <label>Username <input id="c-username" required autocomplete="off" /></label>
-                <label>Display name <input id="c-display" autocomplete="off" /></label>
+                <label>Username <input id="c-username" required maxlength="80" autocomplete="username" placeholder="e.g. amina.khan" /></label>
+                <label>Display name <input id="c-display" maxlength="120" autocomplete="name" placeholder="Name shown in the workspace" /></label>
                 <label class="pw-field">
                   Password
                   <div class="pw-wrap">
                     <input id="c-password" type="password" required minlength="8" autocomplete="new-password" />
                     <button type="button" class="pw-toggle" data-target="c-password" aria-label="Show password">Show</button>
                   </div>
+                  <small class="field-help">Use at least 8 characters. Passwords are never shown after creation.</small>
                 </label>
                 <label class="pw-field">
                   Repeat password
@@ -93,16 +112,17 @@
                     <button type="button" class="pw-toggle" data-target="c-password2" aria-label="Show password">Show</button>
                   </div>
                 </label>
-                <label>Access role
-                  <select id="c-role">
-                    <option value="operator">operator</option>
-                    <option value="admin">admin</option>
-                    <option value="super_admin">super_admin</option>
+                <label class="role-field">Access role
+                  <select id="c-role" aria-describedby="role-help">
+                    <option value="operator">Operator · standard team access</option>
+                    <option value="admin">Admin · department management</option>
+                    <option value="super_admin">Super admin · full workspace access</option>
                   </select>
+                  <small class="field-help" id="role-help">Choose the minimum access this person needs. You can update it later.</small>
                 </label>
-                <button type="submit" id="c-save">Create user</button>
+                <button type="submit" id="c-save"><span>Create account</span><span aria-hidden="true">→</span></button>
               </form>
-              <p id="create-msg" class="form-msg"></p>
+              <p id="create-msg" class="form-msg" role="status" aria-live="polite"></p>
             </article>
 
             <article class="panel admin-panel grow">
@@ -175,7 +195,8 @@
       </main>
     </div>
   </div>
+  <div id="admin-notification-toasts" class="notification-toasts" aria-live="polite" aria-atomic="false"></div>
 
-  <script src="/static/admin.js?v=20261205-user-management1"></script>
+  <script src="/static/admin.js?v=20261216-notification-context1"></script>
 </body>
 </html>

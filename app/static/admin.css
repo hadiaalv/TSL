@@ -373,12 +373,22 @@
 }
 
 .user-row {
-  grid-template-columns: 1.2fr .9fr .8fr 1fr .9fr auto;
+  grid-template-columns: minmax(150px, 1.15fr) minmax(110px, .75fr) minmax(120px, .8fr) minmax(180px, 1.25fr) minmax(110px, .8fr) auto;
 }
+
+.user-ident { min-width: 0; display: grid; gap: .45rem; }
+.user-control { min-width: 0; display: grid; gap: .3rem; }
+.user-control > span { color: var(--muted); font-size: .68rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.user-status { display: grid; justify-items: start; gap: .35rem; }
+.user-status .badge { margin: 0; white-space: nowrap; }
+.user-actions button { min-height: 39px; white-space: nowrap; }
+.user-row .user-control input,
+.user-row .user-control select { width: 100%; }
+.users-table { container-name: user-list; container-type: inline-size; }
 
 .user-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: .4rem;
 }
@@ -535,6 +545,19 @@
   .data-row.google {
     grid-template-columns: 1fr;
   }
+}
+
+@container user-list (max-width: 900px) {
+  .user-row { grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: end; }
+  .user-ident, .user-password { grid-column: span 2; }
+  .user-status, .user-actions { grid-column: span 2; }
+  .user-actions { justify-content: flex-end; }
+}
+
+@container user-list (max-width: 580px) {
+  .user-row { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+  .user-ident, .user-password, .user-status, .user-actions { grid-column: 1; }
+  .user-actions { justify-content: flex-start; }
 }
 
 @media (max-width: 800px) {

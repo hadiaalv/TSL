@@ -472,7 +472,7 @@ def verify_drive_access(user_id: str) -> dict[str, str]:
             supportsAllDrives=True,
             includeItemsFromAllDrives=True,
         ).execute(num_retries=3)
-    except (HttpError, httplib2.HttpLib2Error, OSError) as exc:
+    except HttpError as exc:
         status_code = getattr(getattr(exc, "resp", None), "status", None)
         if status_code == 401:
             message = "Google authorization is no longer valid. Reconnect Google."
@@ -1006,4 +1006,57 @@ def read_google_document(user_id: str, file_id: str) -> dict[str, str]:
         "title": str(metadata.get("name") or "Brand Manual"),
         "content": str(content["content"]),
         "source_url": str(metadata.get("webViewLink") or ""),
+    }
+
+
+def read_google_document_tabs(user_id: str, file_id: str) -> dict[str, Any]:
+    """Fetch tab names and IDs without downloading the document body."""
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+
+    from app import db
+    from app.integrations.google_services import (
+        DRIVE_READ_SCOPE,
+        GoogleConnectionError,
+        load_credentials,
+    )
+
+    token = db.get_google_token(user_id)
+    if not token or not (token.get("token") or token.get("refresh_token")):
+        raise RuntimeError("Connect Google Drive before refreshing Brand Manual tabs.")
+    if DRIVE_READ_SCOPE not in (token.get("scopes") or []):
+        raise RuntimeError("Reconnect Google and approve read-only Drive access.")
+    try:
+        credentials = load_credentials(user_id)
+    except GoogleConnectionError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if credentials is None:
+        raise RuntimeError("Connect Google Drive before refreshing Brand Manual tabs.")
+
+    service = build("docs", "v1", credentials=credentials, cache_discovery=False)
+    try:
+        document = (
+            service.documents()
+            .get(documentId=file_id, includeTabsContent=True)
+            .execute(num_retries=3)
+        )
+    except (HttpError, httplib2.HttpLib2Error, OSError) as exc:
+        status_code = getattr(getattr(exc, "resp", None), "status", None)
+        raise RuntimeError(_file_read_error(status_code)) from exc
+
+    tabs: list[dict[str, str]] = []
+
+    def collect(items: list[dict[str, Any]]) -> None:
+        for item in items:
+            properties = item.get("tabProperties") or {}
+            title = str(properties.get("title") or "").strip()
+            tab_id = str(properties.get("tabId") or "").strip()
+            if title and tab_id:
+                tabs.append({"title": title, "tab_id": tab_id})
+            collect(item.get("childTabs") or [])
+
+    collect(document.get("tabs") or [])
+    return {
+        "title": str(document.get("title") or "Brand Manual"),
+        "tabs": tabs,
     }
