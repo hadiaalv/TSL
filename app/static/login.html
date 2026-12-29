@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css?v=20261206-notifications-cleanup1" />
-  <link rel="stylesheet" href="/static/login.css?v=20261216-login-progress1" />
+  <link rel="stylesheet" href="/static/login.css?v=20261228-email-auth1" />
   <link rel="stylesheet" href="/static/corporate.css?v=20261206-workspace-details1" />
   <link rel="icon" type="image/png" href="/public/logo.png" />
   <link rel="apple-touch-icon" href="/public/logo.png" />
@@ -29,7 +29,7 @@
 
       <form id="login-form" class="login-form" autocomplete="on">
         <label>
-          Username
+          Company email or username
           <input id="username" name="username" type="text" required autocomplete="username" autofocus />
         </label>
         <label>
@@ -40,11 +40,51 @@
           </span>
         </label>
         <button type="submit" id="login-btn">Sign in</button>
+        <div class="login-links">
+          <button type="button" class="text-button" data-show-panel="forgot-panel">Forgot password?</button>
+          <button type="button" class="text-button" data-show-panel="register-panel">Create account</button>
+        </div>
         <p id="login-status" class="login-status" role="status" aria-live="polite" hidden></p>
         <p id="login-error" class="login-error" hidden></p>
       </form>
+
+      <form id="register-panel" class="login-form auth-panel" autocomplete="on" hidden>
+        <h2>Create your account</h2>
+        <p>Only pre-approved company email addresses can register.</p>
+        <label>Name <input name="name" required maxlength="120" autocomplete="name" /></label>
+        <label>Company email <input name="email" type="email" required maxlength="254" autocomplete="email" /></label>
+        <label>Password <input name="password" type="password" required minlength="12" maxlength="256" autocomplete="new-password" /></label>
+        <label>Confirm password <input name="password_confirm" type="password" required minlength="12" maxlength="256" autocomplete="new-password" /></label>
+        <button type="submit">Register</button>
+        <div class="login-links">
+          <button type="button" class="text-button" id="resend-verification">Resend verification</button>
+          <button type="button" class="text-button" data-show-panel="login-form">Back to sign in</button>
+        </div>
+        <p class="login-status" role="status" aria-live="polite" hidden></p>
+        <p class="login-error" role="alert" hidden></p>
+      </form>
+
+      <form id="forgot-panel" class="login-form auth-panel" autocomplete="on" hidden>
+        <h2>Reset your password</h2>
+        <p>We’ll email a one-time reset link if the address is authorized.</p>
+        <label>Company email <input name="email" type="email" required maxlength="254" autocomplete="email" /></label>
+        <button type="submit">Send reset link</button>
+        <div class="login-links"><button type="button" class="text-button" data-show-panel="login-form">Back to sign in</button></div>
+        <p class="login-status" role="status" aria-live="polite" hidden></p>
+        <p class="login-error" role="alert" hidden></p>
+      </form>
+
+      <form id="reset-panel" class="login-form auth-panel" autocomplete="on" hidden>
+        <h2>Choose a new password</h2>
+        <input type="hidden" name="token" />
+        <label>New password <input name="password" type="password" required minlength="12" maxlength="256" autocomplete="new-password" /></label>
+        <label>Confirm password <input name="password_confirm" type="password" required minlength="12" maxlength="256" autocomplete="new-password" /></label>
+        <button type="submit">Update password</button>
+        <p class="login-status" role="status" aria-live="polite" hidden></p>
+        <p class="login-error" role="alert" hidden></p>
+      </form>
     </div>
   </div>
-  <script src="/static/login.js?v=20261216-login-progress1"></script>
+  <script src="/static/login.js?v=20261228-email-auth1"></script>
 </body>
 </html>

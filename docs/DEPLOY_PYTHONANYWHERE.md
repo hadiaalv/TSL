@@ -66,6 +66,12 @@ AUTH_SESSION_HOURS=720
 PUBLIC_BASE_URL=https://<username>.pythonanywhere.com
 DATA_DIR=/home/<username>/TSL/data
 GEMINI_API_KEY=your-gemini-api-key
+EMAIL_SMTP_HOST=smtp.your-company.example
+EMAIL_SMTP_PORT=587
+EMAIL_SMTP_USERNAME=your-mailbox
+EMAIL_SMTP_PASSWORD=your-mailbox-password
+EMAIL_SMTP_FROM="TSL Dashboard <no-reply@your-company.example>"
+EMAIL_SMTP_SSL=false
 ```
 
 Use your actual PythonAnywhere username and URL. The WSGI entry point refuses to
@@ -76,6 +82,17 @@ If preserving an existing database that already contains encrypted Google
 credentials, use the same `AUTH_SECRET` that encrypted those credentials.
 Changing it makes those saved credentials unreadable; users can reconnect
 Google afterward if necessary.
+
+Configure an SMTP sender and HTTPS `PUBLIC_BASE_URL` before inviting staff to
+register. A Super Admin adds and approves company email addresses in
+**Admin → Authorized Emails**. Employees then register with their own name,
+company email, and password and verify the link delivered by email; the app
+does not issue shared passwords. Existing accounts and their roles, department
+memberships, and assigned work remain in the existing database.
+Department leads can publish and manage announcements only for departments they
+lead or selected active members in those departments; they can also publish to
+the Leads audience. Only Super Admins can publish to all employees. Dismissing
+an announcement hides it for that user only.
 
 ## 4. Install dependencies
 
@@ -142,21 +159,18 @@ Save the WSGI file, then click **Reload** in the Web tab.
 3. Test basic workspace operations, then test Gemini separately.
 4. For Google OAuth, add this exact authorized redirect URI in Google Cloud:
    `https://<username>.pythonanywhere.com/api/google/callback`
-5. **Publishing Plan** works as a standalone dashboard. Super admins can add,
-   edit, and remove brands and manage deadlines, sale status, reviewers, and
-   requests directly in the dashboard; no Google Sheet is required. Other users
-   can view and filter the tracker but cannot change it. When a sheet is
-   connected, use **Sync sheet changes** to pull sheet edits into the dashboard;
-   dashboard edits are written back to the Google Sheet. If both sides changed
-   the same field, both values are retained until a super admin selects **Use
-   Sheet** or **Use Dashboard** in the conflict review. Pulls are manual rather
-   than a background job, which is safer for PythonAnywhere WSGI workers.
-   Dashboard-to-sheet writes use the acting super admin's Google connection and
-   require the Google Sheets edit scope. Existing Google connections must
-   reconnect and approve the additional scope before edits can write to Sheets.
-   Data is stored in `data/cos.db`, so keep the existing production database
-   when deploying code updates. The dashboard is a planning tool, not automatic
-   social-media publishing.
+5. **Publishing Plan** displays the verified `Master Plan 26` workbook fields
+   in a compact, sortable table. Search, status, event, reviewer, department,
+   and date filters use the source data; brands remain distinct from departments,
+   employees, events, and tasks. Super admins can add, edit, and remove
+   dashboard plan rows. When a Google Sheet is connected, **Sync sheet
+   changes** pulls source updates and dashboard edits are written back. If both
+   sides changed the same field, both values remain until a super admin selects
+   **Use Sheet** or **Use Dashboard** in conflict review. Pulls are manual
+   rather than a background job, which is safer for PythonAnywhere WSGI
+   workers. Dashboard-to-sheet writes use the acting super admin's Google
+   connection and require the Google Sheets edit scope. Data is stored in
+   `data/cos.db`; keep the existing production database when deploying.
 6. Slack requires each user to authorize their own connection from **Team
    Chat** after the app is configured. Slack redirects the browser back to the
    app, but the app server must also reach `slack.com` to exchange the OAuth
@@ -171,10 +185,18 @@ Save the WSGI file, then click **Reload** in the Web tab.
    After access is available, check the Slack status in **Team Chat** and
    reconnect if the saved token cannot be decrypted; restoring the original
    `AUTH_SECRET` also restores access to tokens encrypted with that secret.
-7. **Brand Manual** is a link to the configured Google Doc; the app does not
-   copy or invent its content. Super admins can refresh its actual tab metadata
-   to provide brand-specific document links. That refresh requires the
-   super admin's Google Drive read-only connection.
+7. **Brand Manual** displays the source Google Doc text in the dashboard,
+   preserving heading, paragraph, list, and table order. Its cache checks the
+   source modification time every five minutes and fetches the content only
+   when it changes. A Super Admin can use **Sync content now** for an immediate
+   refresh. Both automatic refresh and manual sync require an authorized
+   Google Drive read-only connection; if the source cannot be reached, the
+   dashboard shows an error and identifies any last-synced copy rather than
+   presenting invented content as current. The Publishing Plan spreadsheet and
+   Brand Manual document have separate source IDs, sync routes, and cached
+   content; neither page reads content from the other's source. Both can use
+   the same user's Google OAuth connection, with Sheets edit access for plan
+   writes and Drive read-only access for the manual.
    If Google connection logs show `OSError` with no HTTP status, the server
    could not complete its outbound request; this alone does not mean the saved
    token is invalid. From a PythonAnywhere Bash console, check whether the
@@ -287,10 +309,37 @@ Upload `TSL-pythonanywhere-deploy.zip` in the PythonAnywhere **Files** tab to:
 /home/thesociallinks/TSL-pythonanywhere-deploy.zip
 ```
 
-Then run these commands in a Bash console. The archive is verified before
-extraction; it overwrites source files only, not `.env` or `data/`. The
-migration script creates a timestamped database backup under `data/backups/`
-before running the idempotent migrations.
+Before extraction, make a private backup of the current production database,
+environment file, and PythonAnywhere WSGI configuration. The SQLite backup
+uses SQLite's online backup API so it is consistent with a running app:
+
+```bash
+cd /home/thesociallinks
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+BACKUP_DIR="/home/thesociallinks/TSL-backups/$STAMP"
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+cp -p /home/thesociallinks/TSL/.env "$BACKUP_DIR/.env"
+cp -p /var/www/thesociallinks_pythonanywhere_com_wsgi.py "$BACKUP_DIR/"
+/home/thesociallinks/.virtualenvs/tsl/bin/python - "$BACKUP_DIR/cos.db" <<'PY'
+import sqlite3
+import sys
+
+source = sqlite3.connect("/home/thesociallinks/TSL/data/cos.db")
+destination = sqlite3.connect(sys.argv[1])
+source.backup(destination)
+destination.close()
+source.close()
+PY
+chmod 600 "$BACKUP_DIR/.env" "$BACKUP_DIR/cos.db"
+```
+
+Upload the ZIP in the PythonAnywhere **Files** tab to
+`/home/thesociallinks/TSL-pythonanywhere-deploy.zip`, then verify and extract it.
+This archive contains source and migration code only; it excludes `.env`,
+`data/`, databases, uploads, credentials, virtual environments, caches, logs,
+and temporary files. It does not replace the live database, uploads, WSGI
+configuration, Python version, or installed packages.
 
 ```bash
 cd /home/thesociallinks
@@ -302,10 +351,18 @@ cd /home/thesociallinks/TSL
 
 If the Web tab uses a different virtualenv path, replace only the Python
 executable path with the one already configured there; do not create a new
-virtualenv or change Python versions for this update. Confirm that the migration
-prints both the backup location and `Migration complete`. Then click **Reload**
-for the web app. Keep the archive and generated backup until the updated app has
-been checked.
+virtualenv or change Python versions for this update. The migration command
+also makes an integrity-checked database backup under `data/backups/`. Confirm
+that it prints both the backup location and `Migration complete`, then click
+**Reload** in the PythonAnywhere Web tab. Keep the ZIP, pre-update backup, and
+migration backup until you have verified login, registration email delivery,
+Publishing Plan, announcements, and Brand Manual content.
+
+This update's migration is additive: it preserves existing task/announcement
+records, copies legacy task checklist JSON into ordered checklist rows, and
+backfills `due_at` from existing deadlines using `Asia/Karachi` for date-only
+values. New tasks submitted through the dashboard must include a non-empty
+checklist, and completion is rejected until every checklist item is checked.
 
 ### Optional: permanently clear all tasks
 

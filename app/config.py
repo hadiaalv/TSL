@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     auth_password: str = "admin1234"
     auth_session_hours: int = 720
     auth_bypass_local: bool = False
+    email_smtp_host: str = ""
+    email_smtp_port: int = 587
+    email_smtp_username: str = ""
+    email_smtp_password: str = ""
+    email_smtp_from: str = ""
+    email_smtp_ssl: bool = False
 
     google_client_id: str = ""
     google_client_secret: str = ""

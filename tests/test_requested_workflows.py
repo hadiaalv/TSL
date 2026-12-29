@@ -84,6 +84,7 @@ class RequestedWorkflowTests(unittest.TestCase):
                 "assignee_ids": [self.operator["id"]],
                 "title": title,
                 "creatives_required": 4,
+                "checklist": [{"text": "Finish the design", "done": False}],
             },
         )
         self.assertEqual(response.status_code, 200, response.text)
@@ -211,6 +212,7 @@ class RequestedWorkflowTests(unittest.TestCase):
                 "assignee_ids": [self.assignee["id"]],
                 "title": "Another employee's design",
                 "creatives_required": 2,
+                "checklist": [{"text": "Review the design", "done": False}],
             },
         )
         self.assertEqual(other_task.status_code, 200, other_task.text)
@@ -229,7 +231,11 @@ class RequestedWorkflowTests(unittest.TestCase):
 
         completed = self.operator_client.patch(
             f"/api/tasks/{task['id']}",
-            json={"status": "done", "creatives_created": 3},
+            json={
+                "status": "done",
+                "creatives_created": 3,
+                "checklist": [{"text": "Finish the design", "done": True}],
+            },
         )
         self.assertEqual(completed.status_code, 200, completed.text)
         self.assertEqual(completed.json()["creatives_created"], 3)

@@ -1009,6 +1009,167 @@ def read_google_document(user_id: str, file_id: str) -> dict[str, str]:
     }
 
 
+def _brand_manual_credentials(user_id: str) -> Any:
+    from app import db
+    from app.integrations.google_services import (
+        DRIVE_READ_SCOPE,
+        GoogleConnectionError,
+        load_credentials,
+    )
+
+    token = db.get_google_token(user_id)
+    if not token or not (token.get("token") or token.get("refresh_token")):
+        raise RuntimeError("Connect Google Drive before syncing the Brand Manual.")
+    if DRIVE_READ_SCOPE not in (token.get("scopes") or []):
+        raise RuntimeError("Reconnect Google and approve read-only Drive access.")
+    try:
+        credentials = load_credentials(user_id)
+    except GoogleConnectionError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if credentials is None:
+        raise RuntimeError("Connect Google Drive before syncing the Brand Manual.")
+    return credentials
+
+
+def _brand_manual_blocks(document: dict[str, Any]) -> list[dict[str, Any]]:
+    lists = document.get("lists") or {}
+    body = document.get("body") or {}
+    blocks: list[dict[str, Any]] = []
+    for element in body.get("content") or []:
+        paragraph = element.get("paragraph")
+        if paragraph is not None:
+            text = "".join(
+                str((run.get("textRun") or {}).get("content") or "")
+                for run in paragraph.get("elements") or []
+            ).rstrip("\n")
+            if not text:
+                continue
+            bullet = paragraph.get("bullet")
+            if bullet:
+                list_id = str(bullet.get("listId") or "")
+                level = max(0, int(bullet.get("nestingLevel") or 0))
+                list_properties = lists.get(list_id, {}).get("listProperties") or {}
+                nesting_levels = list_properties.get("nestingLevels") or []
+                glyph_type = str(
+                    (nesting_levels[level] if level < len(nesting_levels) else {}).get(
+                        "glyphType"
+                    )
+                    or ""
+                )
+                blocks.append({
+                    "type": "list_item",
+                    "text": text,
+                    "list_id": list_id,
+                    "level": level,
+                    "ordered": glyph_type.startswith("DECIMAL")
+                    or glyph_type.startswith("ALPHA")
+                    or glyph_type.startswith("ROMAN"),
+                })
+                continue
+            style = str(
+                (paragraph.get("paragraphStyle") or {}).get("namedStyleType") or ""
+            )
+            match = re.fullmatch(r"HEADING_([1-6])", style)
+            if style == "TITLE":
+                blocks.append({"type": "heading", "level": 1, "text": text})
+            elif match:
+                blocks.append({
+                    "type": "heading",
+                    "level": int(match.group(1)),
+                    "text": text,
+                })
+            else:
+                blocks.append({"type": "paragraph", "text": text})
+            continue
+
+        table = element.get("table")
+        if table is not None:
+            rows = []
+            for table_row in table.get("tableRows") or []:
+                cells = []
+                for cell in table_row.get("tableCells") or []:
+                    cell_text = []
+                    for cell_element in cell.get("content") or []:
+                        cell_paragraph = cell_element.get("paragraph") or {}
+                        text = "".join(
+                            str((run.get("textRun") or {}).get("content") or "")
+                            for run in cell_paragraph.get("elements") or []
+                        ).strip()
+                        if text:
+                            cell_text.append(text)
+                    cells.append(" ".join(cell_text))
+                rows.append(cells)
+            if rows:
+                blocks.append({"type": "table", "rows": rows})
+    return blocks
+
+
+def get_google_document_metadata(user_id: str, file_id: str) -> dict[str, str]:
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+
+    credentials = _brand_manual_credentials(user_id)
+    service = build("drive", "v3", credentials=credentials, cache_discovery=False)
+    try:
+        metadata = (
+            service.files()
+            .get(
+                fileId=file_id,
+                fields="id,name,mimeType,webViewLink,modifiedTime",
+            )
+            .execute(num_retries=3)
+        )
+    except (HttpError, httplib2.HttpLib2Error, OSError) as exc:
+        status_code = getattr(getattr(exc, "resp", None), "status", None)
+        raise RuntimeError(_file_read_error(status_code)) from exc
+    if metadata.get("mimeType") != _DOC_MIME_TYPE:
+        raise RuntimeError("The configured Brand Manual is not a Google Doc.")
+    return {
+        "title": str(metadata.get("name") or "Brand Manual"),
+        "source_url": str(metadata.get("webViewLink") or ""),
+        "modified_time": str(metadata.get("modifiedTime") or ""),
+    }
+
+
+def read_google_document_structured(
+    user_id: str,
+    file_id: str,
+    *,
+    metadata: Optional[dict[str, str]] = None,
+) -> dict[str, Any]:
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+
+    credentials = _brand_manual_credentials(user_id)
+    metadata = metadata or get_google_document_metadata(user_id, file_id)
+    service = build("docs", "v1", credentials=credentials, cache_discovery=False)
+    try:
+        document = (
+            service.documents()
+            .get(
+                documentId=file_id,
+                fields="title,body.content,lists",
+            )
+            .execute(num_retries=3)
+        )
+    except (HttpError, httplib2.HttpLib2Error, OSError) as exc:
+        status_code = getattr(getattr(exc, "resp", None), "status", None)
+        raise RuntimeError(_file_read_error(status_code)) from exc
+    blocks = _brand_manual_blocks(document)
+    if not blocks:
+        raise RuntimeError("Google Drive returned no readable Brand Manual content.")
+    if sum(len(str(block)) for block in blocks) > 200_000:
+        raise RuntimeError(
+            "The Brand Manual exceeds the 200,000-character sync limit; "
+            "the existing dashboard copy was not changed."
+        )
+    return {
+        **metadata,
+        "title": str(document.get("title") or metadata["title"]),
+        "blocks": blocks,
+    }
+
+
 def read_google_document_tabs(user_id: str, file_id: str) -> dict[str, Any]:
     """Fetch tab names and IDs without downloading the document body."""
     from googleapiclient.discovery import build

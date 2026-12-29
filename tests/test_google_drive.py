@@ -11,12 +11,14 @@ from app import agent, db, main
 from app.brand_import import merge_drive_context
 from app.config import Settings, settings
 from app.integrations.google_drive import (
+    _brand_manual_blocks,
     _extract_downloaded_file,
     _spreadsheet_text,
     _read_file_content,
     fetch_brand_drive_files,
     fetch_recent_drive_files,
     read_google_document,
+    read_google_document_structured,
 )
 from app.integrations.google_services import DRIVE_READ_SCOPE
 
@@ -958,6 +960,109 @@ class GoogleDriveTests(unittest.TestCase):
             self.drive_files.export.return_value.execute.return_value = "x" * 200001
             with self.assertRaisesRegex(RuntimeError, "200,000-character sync limit"):
                 read_google_document(self.user["id"], "manual-doc")
+
+    def test_brand_manual_blocks_preserve_heading_paragraph_list_and_table_order(self):
+        document = {
+            "body": {
+                "content": [
+                    {
+                        "paragraph": {
+                            "paragraphStyle": {"namedStyleType": "HEADING_2"},
+                            "elements": [{"textRun": {"content": "Voice and tone\n"}}],
+                        }
+                    },
+                    {
+                        "paragraph": {
+                            "elements": [{"textRun": {"content": "Use clear language.\n"}}],
+                        }
+                    },
+                    {
+                        "paragraph": {
+                            "bullet": {"listId": "list-1", "nestingLevel": 0},
+                            "elements": [{"textRun": {"content": "Be concise.\n"}}],
+                        }
+                    },
+                    {
+                        "table": {
+                            "tableRows": [{
+                                "tableCells": [
+                                    {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Do\n"}}]}}]},
+                                    {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Don't\n"}}]}}]},
+                                ]
+                            }]
+                        }
+                    },
+                ]
+            },
+            "lists": {
+                "list-1": {
+                    "listProperties": {
+                        "nestingLevels": [{"glyphType": "BULLET"}],
+                    }
+                }
+            },
+        }
+
+        blocks = _brand_manual_blocks(document)
+
+        self.assertEqual(
+            [block["type"] for block in blocks],
+            ["heading", "paragraph", "list_item", "table"],
+        )
+        self.assertEqual(blocks[0], {"type": "heading", "level": 2, "text": "Voice and tone"})
+        self.assertEqual(blocks[2]["text"], "Be concise.")
+        self.assertEqual(blocks[3]["rows"], [["Do", "Don't"]])
+
+    def test_structured_brand_manual_sync_reads_drive_metadata_and_doc_blocks(self):
+        drive_service = MagicMock()
+        drive_service.files.return_value.get.return_value.execute.return_value = {
+            "id": "manual-doc",
+            "name": "Brand Manual",
+            "mimeType": "application/vnd.google-apps.document",
+            "webViewLink": "https://docs.google.com/document/d/manual-doc/edit",
+            "modifiedTime": "2026-04-01T10:00:00Z",
+        }
+        docs_service = MagicMock()
+        docs_service.documents.return_value.get.return_value.execute.return_value = {
+            "title": "Brand Manual",
+            "body": {
+                "content": [
+                    {
+                        "paragraph": {
+                            "paragraphStyle": {"namedStyleType": "HEADING_1"},
+                            "elements": [{"textRun": {"content": "Identity\n"}}],
+                        }
+                    },
+                    {
+                        "paragraph": {
+                            "elements": [{"textRun": {"content": "Use the approved name.\n"}}],
+                        }
+                    },
+                ]
+            },
+            "lists": {},
+        }
+        with (
+            patch(
+                "app.integrations.google_drive._brand_manual_credentials",
+                return_value=object(),
+            ),
+            patch(
+                "googleapiclient.discovery.build",
+                side_effect=[drive_service, docs_service],
+            ),
+        ):
+            result = read_google_document_structured("user-id", "manual-doc")
+
+        self.assertEqual(result["title"], "Brand Manual")
+        self.assertEqual(result["modified_time"], "2026-04-01T10:00:00Z")
+        self.assertEqual(
+            result["blocks"],
+            [
+                {"type": "heading", "level": 1, "text": "Identity"},
+                {"type": "paragraph", "text": "Use the approved name."},
+            ],
+        )
 
     def test_drive_context_merge_preserves_manual_context_and_replaces_old_import(self):
         original = (

@@ -60,6 +60,7 @@ class DepartmentWorkspaceTests(unittest.TestCase):
             "assignee_ids": [self.ann["id"]],
             **extra,
         }
+        body.setdefault("checklist", [{"text": "Test checklist item", "done": False}])
         res = self.sa.post("/api/tasks", json=body)
         self.assertEqual(res.status_code, 200, res.text)
         return res.json()
@@ -142,7 +143,11 @@ class DepartmentWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.ann_c.post("/api/tasks", json=body).status_code, 403)
         request = self.ann_c.post(
             "/api/tasks",
-            json={**body, "department_id": self.writing["id"]},
+            json={
+                **body,
+                "department_id": self.writing["id"],
+                "checklist": [{"text": "Describe the requested work", "done": False}],
+            },
         )
         self.assertEqual(request.status_code, 200, request.text)
         self.assertEqual(request.json()["triage_status"], "pending")
@@ -189,7 +194,10 @@ class DepartmentWorkspaceTests(unittest.TestCase):
         unassigned = self._create(title="Loose", assignee_ids=[])
         past = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%d")
         overdue = self._create(title="Late", deadline=past)
-        done = self._create(title="Finished")
+        done = self._create(
+            title="Finished",
+            checklist=[{"text": "Finish the task", "done": True}],
+        )
         self.sa.patch(f"/api/tasks/{done['id']}", json={"status": "done"})
 
         def titles(client, **params):

@@ -511,18 +511,35 @@ def parse_master_plan(content: bytes) -> dict[str, object]:
         event_index = headers.get("upcoming events")
         brand_fields = {
             "graphics_checked_by": headers.get("graphics checked by"),
+            "new_year_sale": headers.get("new year sale"),
             "sale_status": headers.get("12.12 sale status"),
             "graphics_till_date": headers.get("graphics till date"),
             "planning_till_date": headers.get("planning till date"),
             "planning_due_date": headers.get("due date for planning"),
             "planning_date_request": headers.get("planning date request"),
             "planning_request_status": headers.get("planning request status"),
+            "creatives_included_in_sale_and_launch_plan": headers.get(
+                "creatives included in sale and launch plan"
+            ),
             "graphics_due_date": headers.get("due date for graphics"),
+            "graphics_date_request": headers.get("graphics date request"),
             "graphics_request_status": headers.get("graphics request status"),
+            "upcoming_events": headers.get("upcoming events"),
+            "extra_stories_required": headers.get("extra stories required"),
+            "newsletters": headers.get("newsletters"),
+            "social_media_scheduling": headers.get("social media scheduling"),
             "social_scheduling_due_date": headers.get(
                 "due date for social media scheduling"
             ),
             "social_scheduling_issue": headers.get("delay in scheduling issue"),
+            "sale_new_collection": headers.get("sale | new collection"),
+            "pre_hype": headers.get("pre-hype"),
+            "sale_stories": headers.get("sale stories"),
+            "sale_grid": headers.get("sale grid"),
+            "sale_banner": headers.get("sale banner"),
+            "dec_25_stories": headers.get("25 dec stories"),
+            "new_year_stories": headers.get("new year stories"),
+            "christmas_stories": headers.get("christmas stories"),
         }
         tasks = []
         brand_rows = []
@@ -545,6 +562,7 @@ def parse_master_plan(content: bytes) -> dict[str, object]:
                 "planning_due_date",
                 "graphics_due_date",
                 "social_scheduling_due_date",
+                "social_media_scheduling",
             ):
                 brand_row[f"{field}_iso"] = _spreadsheet_date(brand_row[field])
             brand_row["status"] = (

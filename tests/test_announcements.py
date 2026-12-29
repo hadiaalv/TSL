@@ -31,9 +31,31 @@ class AnnouncementApiTests(unittest.TestCase):
             "announcement-other",
             hash_password(PASSWORD),
         )
+        self.lead = db.create_user(
+            "announcement-lead",
+            hash_password(PASSWORD),
+        )
+        self.lead_department = db.list_departments()[0]
+        db.add_department_member(
+            self.lead_department["id"],
+            self.lead["id"],
+            self.admin["id"],
+        )
+        db.add_department_member(
+            self.lead_department["id"],
+            self.employee["id"],
+            self.admin["id"],
+        )
+        db.set_department_lead(self.lead_department["id"], self.lead["id"])
+        self.other_department = next(
+            department
+            for department in db.list_departments()
+            if department["id"] != self.lead_department["id"]
+        )
         self.admin_client = self._client("announcement-admin")
         self.employee_client = self._client("announcement-employee")
         self.other_client = self._client("announcement-other")
+        self.lead_client = self._client("announcement-lead")
 
     def tearDown(self):
         settings.data_dir = self.old_data_dir
@@ -75,6 +97,28 @@ class AnnouncementApiTests(unittest.TestCase):
         notifications = self.employee_client.get("/api/notifications").json()
         self.assertEqual(notifications["unread_count"], 1)
         self.assertEqual(notifications["items"][0]["notification_type"], "announcement")
+
+    def test_pinned_announcement_dismissal_is_per_user_and_includes_author(self):
+        created = self.admin_client.post(
+            "/api/announcements",
+            json={"title": "Pinned update", "content": "Read this", "pinned": True},
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        announcement_id = created.json()["id"]
+
+        employee_item = self.employee_client.get("/api/announcements").json()[0]
+        self.assertEqual(employee_item["author_name"], "announcement-admin")
+        self.assertTrue(employee_item["pinned"])
+        self.assertIsNone(employee_item["dismissed_at"])
+
+        dismissed = self.employee_client.post(
+            f"/api/announcements/{announcement_id}/dismiss"
+        )
+        self.assertEqual(dismissed.status_code, 200, dismissed.text)
+        dismissed_item = self.employee_client.get("/api/announcements").json()[0]
+        self.assertIsNotNone(dismissed_item["dismissed_at"])
+        other_item = self.other_client.get("/api/announcements").json()[0]
+        self.assertIsNone(other_item["dismissed_at"])
 
     def test_update_changes_content_and_audience_without_resetting_reads(self):
         created = self.admin_client.post(
@@ -191,6 +235,73 @@ class AnnouncementApiTests(unittest.TestCase):
             json={"title": "Invalid audience", "audience": "users", "user_ids": ["unknown"]},
         )
         self.assertEqual(invalid.status_code, 422)
+
+    def test_department_leads_can_publish_only_to_their_authorized_scope(self):
+        options = self.lead_client.get("/api/announcements/options")
+        self.assertEqual(options.status_code, 200, options.text)
+        self.assertEqual(
+            [department["id"] for department in options.json()["departments"]],
+            [self.lead_department["id"]],
+        )
+        self.assertEqual(
+            {user["id"] for user in options.json()["users"]},
+            {self.lead["id"], self.employee["id"]},
+        )
+
+        body = {
+            "title": "Lead update",
+            "audience": "departments",
+            "department_ids": [self.lead_department["id"]],
+            "pinned": True,
+        }
+        created = self.lead_client.post("/api/announcements", json=body)
+        self.assertEqual(created.status_code, 200, created.text)
+        announcement_id = created.json()["id"]
+        self.assertEqual(len(self.employee_client.get("/api/announcements").json()), 1)
+
+        outside_department = self.lead_client.post(
+            "/api/announcements",
+            json={
+                "title": "Outside scope",
+                "audience": "departments",
+                "department_ids": [self.other_department["id"]],
+            },
+        )
+        self.assertEqual(outside_department.status_code, 403)
+        global_audience = self.lead_client.post(
+            "/api/announcements",
+            json={"title": "All employees", "audience": "all"},
+        )
+        self.assertEqual(global_audience.status_code, 403)
+
+        update = self.lead_client.put(
+            f"/api/announcements/{announcement_id}",
+            json={
+                "title": "Updated by lead",
+                "audience": "users",
+                "user_ids": [self.employee["id"]],
+            },
+        )
+        self.assertEqual(update.status_code, 200, update.text)
+        outside_user = self.lead_client.put(
+            f"/api/announcements/{announcement_id}",
+            json={
+                "title": "Invalid recipient",
+                "audience": "users",
+                "user_ids": [self.other_employee["id"]],
+            },
+        )
+        self.assertEqual(outside_user.status_code, 403)
+
+        all_leads = self.lead_client.post(
+            "/api/announcements",
+            json={"title": "Lead circle", "audience": "leads"},
+        )
+        self.assertEqual(all_leads.status_code, 200, all_leads.text)
+        self.assertEqual(
+            {item["id"] for item in self.lead_client.get("/api/announcements").json()},
+            {all_leads.json()["id"]},
+        )
 
 
 if __name__ == "__main__":

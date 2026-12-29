@@ -10,7 +10,7 @@ import re
 import shutil
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from zoneinfo import ZoneInfo
@@ -170,6 +170,25 @@ def decrypt_google_token_data(data: dict[str, Any]) -> dict[str, Any]:
 
 def _now() -> str:
     return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+
+
+def normalize_task_due_at(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    raw = value.strip()
+    try:
+        if len(raw) == 10:
+            local_date = date.fromisoformat(raw)
+            parsed = datetime.combine(
+                local_date, time(23, 59, 59), tzinfo=ZoneInfo("Asia/Karachi")
+            )
+        else:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Karachi"))
+    except ValueError as exc:
+        raise ValueError("due_at must be an ISO date or datetime") from exc
+    return parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 def _uid() -> str:
@@ -575,6 +594,8 @@ def _migrate_requested_workflows(conn: sqlite3.Connection) -> None:
             title TEXT NOT NULL DEFAULT '',
             content TEXT NOT NULL DEFAULT '',
             synced_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            modified_time TEXT NOT NULL DEFAULT '',
+            checked_at TEXT,
             synced_at TEXT,
             updated_at TEXT NOT NULL
         );
@@ -590,6 +611,18 @@ def _migrate_requested_workflows(conn: sqlite3.Connection) -> None:
             "ALTER TABLE international_days ADD COLUMN "
             "category TEXT NOT NULL DEFAULT 'Observance'"
         )
+    brand_manual_cols = {
+        row[1] for row in conn.execute(
+            "PRAGMA table_info(brand_manual_cache)"
+        ).fetchall()
+    }
+    if "modified_time" not in brand_manual_cols:
+        conn.execute(
+            "ALTER TABLE brand_manual_cache ADD COLUMN "
+            "modified_time TEXT NOT NULL DEFAULT ''"
+        )
+    if "checked_at" not in brand_manual_cols:
+        conn.execute("ALTER TABLE brand_manual_cache ADD COLUMN checked_at TEXT")
     due_request_cols = {
         row[1] for row in conn.execute(
             "PRAGMA table_info(publishing_due_date_requests)"
@@ -906,6 +939,40 @@ def _migrate_workspace(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_announcement_users_user
             ON announcement_users(user_id, acknowledged_at);
+        CREATE TABLE IF NOT EXISTS authorized_emails (
+            email TEXT PRIMARY KEY COLLATE NOCASE,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'approved', 'deactivated')),
+            added_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS auth_email_tokens (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_hash TEXT NOT NULL UNIQUE,
+            purpose TEXT NOT NULL CHECK (purpose IN ('verify_email', 'password_reset')),
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            used_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_auth_email_tokens_user_purpose
+            ON auth_email_tokens(user_id, purpose, used_at);
+        CREATE TABLE IF NOT EXISTS announcement_dismissals (
+            announcement_id TEXT NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            dismissed_at TEXT NOT NULL,
+            PRIMARY KEY (announcement_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS task_checklist_items (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            label TEXT NOT NULL,
+            is_checked INTEGER NOT NULL DEFAULT 0,
+            position INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_checklist_items_task_position
+            ON task_checklist_items(task_id, position);
         """
     )
 
@@ -916,6 +983,31 @@ def _migrate_workspace(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
 
     add_columns("departments", {"lead_user_id": "TEXT REFERENCES users(id) ON DELETE SET NULL"})
+    existing_user_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()
+    }
+    had_email_column = "email" in existing_user_cols
+    add_columns(
+        "users",
+        {
+            "email": "TEXT",
+            "email_verified": "INTEGER NOT NULL DEFAULT 1",
+        },
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique "
+        "ON users(email COLLATE NOCASE) WHERE email IS NOT NULL"
+    )
+    if not had_email_column:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO authorized_emails
+                (email, status, added_by, created_at, updated_at)
+            SELECT lower(trim(email)), 'approved', NULL, created_at, updated_at
+            FROM users
+            WHERE email IS NOT NULL AND trim(email) != ''
+            """
+        )
     add_columns(
         "tasks",
         {
@@ -923,10 +1015,49 @@ def _migrate_workspace(conn: sqlite3.Connection) -> None:
             "created_by": "TEXT REFERENCES users(id)",
             "checklist_json": "TEXT NOT NULL DEFAULT '[]'",
             "links_json": "TEXT NOT NULL DEFAULT '[]'",
+            "due_at": "TEXT",
             "triage_status": "TEXT NOT NULL DEFAULT 'approved'",
             "triage_comment": "TEXT NOT NULL DEFAULT ''",
         },
     )
+    for row in conn.execute(
+        "SELECT id, deadline, checklist_json FROM tasks"
+    ).fetchall():
+        if row["deadline"] and not conn.execute(
+            "SELECT 1 FROM tasks WHERE id = ? AND due_at IS NOT NULL", (row["id"],)
+        ).fetchone():
+            conn.execute(
+                "UPDATE tasks SET due_at = ? WHERE id = ?",
+                (normalize_task_due_at(row["deadline"]), row["id"]),
+            )
+        if conn.execute(
+            "SELECT 1 FROM task_checklist_items WHERE task_id = ? LIMIT 1",
+            (row["id"],),
+        ).fetchone():
+            continue
+        try:
+            legacy_items = json.loads(row["checklist_json"] or "[]")
+        except (TypeError, ValueError):
+            legacy_items = []
+        if not isinstance(legacy_items, list):
+            continue
+        for position, item in enumerate(legacy_items):
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("text") or item.get("label") or "").strip()[:300]
+            if not label:
+                continue
+            conn.execute(
+                """
+                INSERT INTO task_checklist_items (id, task_id, label, is_checked, position)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    _uid(), row["id"], label,
+                    1 if item.get("done", item.get("checked", False)) else 0,
+                    position,
+                ),
+            )
     add_columns(
         "task_events",
         {
@@ -1462,6 +1593,242 @@ def list_users(include_inactive: bool = True) -> list[dict[str, Any]]:
     q += " ORDER BY role, username"
     with connect() as conn:
         return [dict(r) for r in conn.execute(q).fetchall()]
+
+
+def is_email_authorized(email: str) -> bool:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM authorized_emails WHERE email = ? COLLATE NOCASE "
+            "AND status = 'approved'",
+            (email.strip(),),
+        ).fetchone()
+    return row is not None
+
+
+def list_authorized_emails() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT email, status, added_by, created_at, updated_at
+            FROM authorized_emails
+            ORDER BY email COLLATE NOCASE
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def add_authorized_email(email: str, status: str, actor_user_id: str) -> dict[str, Any]:
+    if status not in ("pending", "approved", "deactivated"):
+        raise ValueError("Invalid authorized email status")
+    now = _now()
+    normalized = email.strip().lower()
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO authorized_emails (email, status, added_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (normalized, status, actor_user_id, now, now),
+        )
+        row = conn.execute(
+            "SELECT email, status, added_by, created_at, updated_at "
+            "FROM authorized_emails WHERE email = ?",
+            (normalized,),
+        ).fetchone()
+    return dict(row) if row else {}
+
+
+def update_authorized_email(email: str, status: str) -> Optional[dict[str, Any]]:
+    if status not in ("pending", "approved", "deactivated"):
+        raise ValueError("Invalid authorized email status")
+    with connect() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE authorized_emails SET status = ?, updated_at = ?
+            WHERE email = ? COLLATE NOCASE
+            """,
+            (status, _now(), email.strip()),
+        )
+        if not cursor.rowcount:
+            return None
+        row = conn.execute(
+            "SELECT email, status, added_by, created_at, updated_at "
+            "FROM authorized_emails WHERE email = ? COLLATE NOCASE",
+            (email.strip(),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def delete_authorized_email(email: str) -> bool:
+    with connect() as conn:
+        cursor = conn.execute(
+            "DELETE FROM authorized_emails WHERE email = ? COLLATE NOCASE",
+            (email.strip(),),
+        )
+    return cursor.rowcount == 1
+
+
+def create_registered_user(
+    email: str,
+    display_name: str,
+    password_hash: str,
+) -> dict[str, Any]:
+    normalized = email.strip().lower()
+    now = _now()
+    user_id = _uid()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute(
+            "SELECT 1 FROM authorized_emails WHERE email = ? COLLATE NOCASE "
+            "AND status = 'approved'",
+            (normalized,),
+        ).fetchone():
+            raise ValueError("This email is not approved for registration.")
+        if conn.execute(
+            "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE "
+            "OR email = ? COLLATE NOCASE",
+            (normalized, normalized),
+        ).fetchone():
+            raise ValueError("An account already exists for this email.")
+        conn.execute(
+            """
+            INSERT INTO users
+                (id, username, email, email_verified, password_hash, display_name,
+                 role, status, created_at, updated_at)
+            VALUES (?, ?, ?, 0, ?, ?, 'operator', 'pending_verification', ?, ?)
+            """,
+            (
+                user_id, normalized, normalized, password_hash,
+                display_name.strip(), now, now,
+            ),
+        )
+    return get_user(user_id) or {}
+
+
+def create_auth_email_token(
+    user_id: str,
+    token_hash: str,
+    purpose: str,
+    expires_at: str,
+) -> None:
+    if purpose not in ("verify_email", "password_reset"):
+        raise ValueError("Invalid authentication token purpose")
+    now = _now()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            UPDATE auth_email_tokens SET used_at = ?
+            WHERE user_id = ? AND purpose = ? AND used_at IS NULL
+            """,
+            (now, user_id, purpose),
+        )
+        conn.execute(
+            """
+            INSERT INTO auth_email_tokens
+                (id, user_id, token_hash, purpose, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (_uid(), user_id, token_hash, purpose, expires_at, now),
+        )
+
+
+def get_user_for_email_action(token_hash: str, purpose: str) -> Optional[dict[str, Any]]:
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT u.* FROM auth_email_tokens t
+            JOIN users u ON u.id = t.user_id
+            WHERE t.token_hash = ? AND t.purpose = ? AND t.used_at IS NULL
+              AND t.expires_at > ?
+            """,
+            (token_hash, purpose, now),
+        ).fetchone()
+    return row_to_dict(row)
+
+
+def consume_email_verification_token(token_hash: str) -> Optional[dict[str, Any]]:
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """
+            SELECT t.id AS token_id, u.id AS user_id, u.email
+            FROM auth_email_tokens t JOIN users u ON u.id = t.user_id
+            JOIN authorized_emails a ON a.email = u.email COLLATE NOCASE
+            WHERE t.token_hash = ? AND t.purpose = 'verify_email'
+              AND t.used_at IS NULL AND t.expires_at > ?
+              AND a.status = 'approved'
+            """,
+            (token_hash, now),
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            """
+            UPDATE users SET email_verified = 1, status = 'active', updated_at = ?
+            WHERE id = ?
+            """,
+            (now, row["user_id"]),
+        )
+        conn.execute(
+            "UPDATE auth_email_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL",
+            (now, row["token_id"]),
+        )
+        user = conn.execute(
+            "SELECT * FROM users WHERE id = ?", (row["user_id"],)
+        ).fetchone()
+    return row_to_dict(user)
+
+
+def reset_password_with_email_token(
+    token_hash: str,
+    password_hash: str,
+) -> Optional[dict[str, Any]]:
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """
+            SELECT t.id AS token_id, u.id AS user_id
+            FROM auth_email_tokens t JOIN users u ON u.id = t.user_id
+            JOIN authorized_emails a ON a.email = u.email COLLATE NOCASE
+            WHERE t.token_hash = ? AND t.purpose = 'password_reset'
+              AND t.used_at IS NULL AND t.expires_at > ?
+              AND a.status = 'approved' AND u.status = 'active'
+              AND u.email_verified = 1
+            """,
+            (token_hash, now),
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+            (password_hash, now, row["user_id"]),
+        )
+        conn.execute(
+            "UPDATE auth_email_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL",
+            (now, row["token_id"]),
+        )
+        user = conn.execute(
+            "SELECT * FROM users WHERE id = ?", (row["user_id"],)
+        ).fetchone()
+    return row_to_dict(user)
+
+
+def get_user_for_password_reset(email: str) -> Optional[dict[str, Any]]:
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT u.* FROM users u
+            JOIN authorized_emails a ON a.email = u.email COLLATE NOCASE
+            WHERE u.email = ? COLLATE NOCASE AND u.email_verified = 1
+              AND u.status = 'active' AND a.status = 'approved'
+            """,
+            (email.strip(),),
+        ).fetchone()
+    return row_to_dict(row)
 
 
 def create_user(
@@ -3284,6 +3651,22 @@ def led_department_ids(user_id: str) -> list[str]:
         ]
 
 
+def department_lead_user_ids() -> list[str]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT d.lead_user_id
+            FROM departments d
+            JOIN users u ON u.id = d.lead_user_id AND u.status = 'active'
+            JOIN department_members m
+              ON m.department_id = d.id AND m.user_id = d.lead_user_id
+            WHERE d.status = 'active'
+            ORDER BY d.lead_user_id
+            """
+        ).fetchall()
+    return [str(row["lead_user_id"]) for row in rows]
+
+
 def user_department_ids(user_id: str) -> list[str]:
     with connect() as conn:
         return [
@@ -3312,6 +3695,7 @@ def create_task(
     owner: str = "me",
     priority: str = "P2",
     deadline: Optional[str] = None,
+    due_at: Optional[str] = None,
     status: str = "open",
     next_follow_up: Optional[str] = None,
     waiting_on: str = "",
@@ -3339,15 +3723,16 @@ def create_task(
             ids = [legacy_owner["id"]]
     ids = _active_user_ids(ids)
     owner_name = _owner_label(ids) if ids else (owner or "me")
+    normalized_due_at = normalize_task_due_at(due_at or deadline)
     with connect() as conn:
         conn.execute(
             """
             INSERT INTO tasks (
                 id, business_id, title, category, owner, priority, deadline, status,
                 next_follow_up, waiting_on, notes, source, source_ref, created_at, updated_at,
-                department_id, created_by, checklist_json, links_json, triage_status,
+                department_id, created_by, checklist_json, links_json, triage_status, due_at,
                 creatives_required, is_verbal_assignment
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tid,
@@ -3370,10 +3755,12 @@ def create_task(
                 json.dumps(checklist or []),
                 json.dumps(links or []),
                 triage_status,
+                normalized_due_at,
                 max(0, int(creatives_required or 0)),
                 1 if is_verbal_assignment else 0,
             ),
         )
+        _store_task_checklist(conn, tid, checklist or [])
         for user_id in ids:
             conn.execute(
                 "INSERT OR IGNORE INTO task_assignees (task_id, user_id, assigned_by, assigned_at) "
@@ -3573,15 +3960,16 @@ def decide_verbal_task_request(
             conn.execute(
                 """
                 INSERT INTO tasks
-                    (id, business_id, title, category, owner, priority, deadline, status,
+                    (id, business_id, title, category, owner, priority, deadline, due_at, status,
                      notes, source, source_ref, created_at, updated_at, department_id,
                      created_by, triage_status, is_verbal_assignment)
-                VALUES (?, ?, ?, 'verbal_assignment', ?, ?, ?, 'open', ?,
+                VALUES (?, ?, ?, 'verbal_assignment', ?, ?, ?, ?, 'open', ?,
                         'verbal_assignment', ?, ?, ?, ?, ?, 'approved', 1)
                 """,
                 (
                     task_id, request["business_id"], task_title, assignee["username"],
-                    request["priority"], request["due_date"], task_notes,
+                    request["priority"], request["due_date"],
+                    normalize_task_due_at(request["due_date"]), task_notes,
                     f"verbal-request:{request_id}", now, now, request["department_id"],
                     actor_user_id,
                 ),
@@ -3658,6 +4046,27 @@ def _json_list(raw: Any) -> list[Any]:
     except (TypeError, ValueError):
         return []
     return value if isinstance(value, list) else []
+
+
+def _store_task_checklist(
+    conn: sqlite3.Connection, task_id: str, checklist: list[dict[str, Any]]
+) -> None:
+    conn.execute("DELETE FROM task_checklist_items WHERE task_id = ?", (task_id,))
+    for position, item in enumerate(checklist):
+        label = str(item.get("text") or item.get("label") or "").strip()
+        if not label:
+            continue
+        conn.execute(
+            """
+            INSERT INTO task_checklist_items (id, task_id, label, is_checked, position)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                _uid(), task_id, label[:300],
+                1 if item.get("done", item.get("checked", False)) else 0,
+                position,
+            ),
+        )
 
 
 _TASK_SELECT = """
@@ -3817,7 +4226,30 @@ def _enrich_tasks(
         task["unread_comments"] = unread.get(task["id"], 0)
         task["running_timers"] = running.get(task["id"], [])
         task["description"] = task.get("notes") or ""
-        task["checklist"] = _json_list(task.pop("checklist_json", "[]"))
+    checklist_items: dict[str, list[dict[str, Any]]] = {}
+    for row in conn.execute(
+        f"""
+        SELECT task_id, id, label, is_checked, position
+        FROM task_checklist_items
+        WHERE task_id IN ({marks})
+        ORDER BY task_id, position, id
+        """,
+        ids,
+    ):
+        checklist_items.setdefault(row["task_id"], []).append(
+            {
+                "id": row["id"],
+                "label": row["label"],
+                "text": row["label"],
+                "is_checked": bool(row["is_checked"]),
+                "checked": bool(row["is_checked"]),
+                "done": bool(row["is_checked"]),
+                "position": row["position"],
+            }
+        )
+    for task in tasks:
+        legacy_checklist = _json_list(task.pop("checklist_json", "[]"))
+        task["checklist"] = checklist_items.get(task["id"], legacy_checklist)
         task["links"] = _json_list(task.pop("links_json", "[]"))
     return tasks
 
@@ -4467,9 +4899,16 @@ def sync_master_plan_rows(
 def list_master_plan_rows() -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute(
-            "SELECT row_json FROM master_plan_rows ORDER BY brand_name COLLATE NOCASE"
+            """
+            SELECT row_json, updated_at
+            FROM master_plan_rows
+            ORDER BY brand_name COLLATE NOCASE
+            """
         ).fetchall()
-    return [json.loads(row["row_json"]) for row in rows]
+    return [
+        {**json.loads(row["row_json"]), "last_updated_at": row["updated_at"]}
+        for row in rows
+    ]
 
 
 def get_master_plan_row(brand_name: str) -> Optional[dict[str, Any]]:
@@ -4558,26 +4997,41 @@ def save_brand_manual_cache(
     title: str,
     content: str,
     synced_by: str,
+    modified_time: str = "",
 ) -> dict[str, Any]:
     now = _now()
     with connect() as conn:
         conn.execute(
             """
             INSERT INTO brand_manual_cache
-                (cache_id, document_id, source_url, title, content, synced_by, synced_at, updated_at)
-            VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+                (cache_id, document_id, source_url, title, content, synced_by,
+                 modified_time, checked_at, synced_at, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(cache_id) DO UPDATE SET
                 document_id = excluded.document_id,
                 source_url = excluded.source_url,
                 title = excluded.title,
                 content = excluded.content,
                 synced_by = excluded.synced_by,
+                modified_time = excluded.modified_time,
+                checked_at = excluded.checked_at,
                 synced_at = excluded.synced_at,
                 updated_at = excluded.updated_at
             """,
-            (document_id, source_url, title, content, synced_by, now, now),
+            (
+                document_id, source_url, title, content, synced_by,
+                modified_time, now, now, now,
+            ),
         )
     return get_brand_manual_cache() or {}
+
+
+def touch_brand_manual_cache_check() -> None:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE brand_manual_cache SET checked_at = ? WHERE cache_id = 1",
+            (_now(),),
+        )
 
 
 def save_brand_manual_tabs(tabs: list[dict[str, str]]) -> None:
@@ -4818,9 +5272,16 @@ def delete_master_plan_row(brand_name: str) -> None:
 def list_master_plan_manual_rows() -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute(
-            "SELECT row_json FROM master_plan_manual_rows ORDER BY brand_name COLLATE NOCASE"
+            """
+            SELECT row_json, updated_at
+            FROM master_plan_manual_rows
+            ORDER BY brand_name COLLATE NOCASE
+            """
         ).fetchall()
-    return [json.loads(row["row_json"]) for row in rows]
+    return [
+        {**json.loads(row["row_json"]), "last_updated_at": row["updated_at"]}
+        for row in rows
+    ]
 
 
 def import_google_sheet_task(
@@ -4857,10 +5318,10 @@ def import_google_sheet_task(
         inserted = conn.execute(
             """
             INSERT OR IGNORE INTO tasks (
-                id, business_id, title, category, owner, priority, deadline, status,
+                id, business_id, title, category, owner, priority, deadline, due_at, status,
                 next_follow_up, waiting_on, notes, source, source_ref, created_at,
                 updated_at, department_id, created_by, checklist_json, links_json
-            ) VALUES (?, ?, ?, 'other', 'me', 'P2', ?, 'open', NULL, '', ?,
+            ) VALUES (?, ?, ?, 'other', 'me', 'P2', ?, ?, 'open', NULL, '', ?,
                       'google_sheet', ?, ?, ?, ?, ?, '[]', '[]')
             """,
             (
@@ -4868,6 +5329,7 @@ def import_google_sheet_task(
                 business_id,
                 title,
                 deadline,
+                normalize_task_due_at(deadline),
                 notes,
                 source_ref,
                 now,
@@ -5144,6 +5606,10 @@ def update_task(
         if legacy_owner:
             assignee_ids = [legacy_owner["id"]]
     updates.pop("owner", None)
+    if "due_at" in fields:
+        updates["due_at"] = normalize_task_due_at(fields["due_at"])
+    elif "deadline" in fields:
+        updates["due_at"] = normalize_task_due_at(fields["deadline"])
     deadline_change_reason = str(fields.get("deadline_change_reason") or "").strip()
     previous = get_task(task_id) if ({"status", "priority", "deadline"} & set(updates)) else None
     if updates:
@@ -5151,6 +5617,8 @@ def update_task(
         cols = ", ".join(f"{k} = ?" for k in updates)
         with connect() as conn:
             conn.execute(f"UPDATE tasks SET {cols} WHERE id = ?", (*updates.values(), task_id))
+            if fields.get("checklist") is not None:
+                _store_task_checklist(conn, task_id, fields["checklist"])
     if assignee_ids is not None:
         set_task_assignees(task_id, _active_user_ids(assignee_ids), actor_user_id)
     elif fields.get("owner") == "me":
@@ -5981,6 +6449,18 @@ def create_announcement(
                     (aid, uid, now),
                 )
             targeted = list(dict.fromkeys(user_ids or []))
+        elif audience == "leads":
+            rows = conn.execute(
+                """
+                SELECT DISTINCT d.lead_user_id AS id
+                FROM departments d
+                JOIN users u ON u.id = d.lead_user_id AND u.status = 'active'
+                JOIN department_members m
+                  ON m.department_id = d.id AND m.user_id = d.lead_user_id
+                WHERE d.status = 'active'
+                """
+            ).fetchall()
+            targeted = [row["id"] for row in rows]
         else:
             audience = "all"
             rows = conn.execute(
@@ -6094,6 +6574,18 @@ def update_announcement(
                 targeted = set()
         elif audience == "users":
             targeted = set(user_ids)
+        elif audience == "leads":
+            rows = conn.execute(
+                """
+                SELECT DISTINCT d.lead_user_id AS id
+                FROM departments d
+                JOIN users u ON u.id = d.lead_user_id AND u.status = 'active'
+                JOIN department_members m
+                  ON m.department_id = d.id AND m.user_id = d.lead_user_id
+                WHERE d.status = 'active'
+                """
+            ).fetchall()
+            targeted = {row["id"] for row in rows}
         else:
             rows = conn.execute(
                 "SELECT id FROM users WHERE status = 'active'"
@@ -6184,8 +6676,11 @@ def list_announcements(viewer: dict[str, Any]) -> list[dict[str, Any]]:
         if viewer.get("role") == "super_admin":
             rows = conn.execute(
                 """
-                SELECT a.*, NULL AS received_at, NULL AS read_at, NULL AS acknowledged_at
+                SELECT a.*, NULL AS received_at, NULL AS read_at,
+                       NULL AS acknowledged_at,
+                       COALESCE(NULLIF(u.display_name, ''), u.username, 'Unknown') AS author_name
                 FROM announcements a
+                LEFT JOIN users u ON u.id = a.created_by
                 WHERE (a.publish_at IS NULL OR a.publish_at <= ?)
                   AND (a.expires_at IS NULL OR a.expires_at >= ?)
                 ORDER BY a.pinned DESC, a.publish_at DESC
@@ -6195,9 +6690,11 @@ def list_announcements(viewer: dict[str, Any]) -> list[dict[str, Any]]:
         else:
             rows = conn.execute(
                 """
-                SELECT a.*, au.received_at, au.read_at, au.acknowledged_at
+                SELECT a.*, au.received_at, au.read_at, au.acknowledged_at,
+                       COALESCE(NULLIF(u.display_name, ''), u.username, 'Unknown') AS author_name
                 FROM announcements a
                 JOIN announcement_users au ON au.announcement_id = a.id AND au.user_id = ?
+                LEFT JOIN users u ON u.id = a.created_by
                 WHERE (a.publish_at IS NULL OR a.publish_at <= ?)
                   AND (a.expires_at IS NULL OR a.expires_at >= ?)
                                     AND (a.audience != 'departments' OR EXISTS (
@@ -6210,10 +6707,52 @@ def list_announcements(viewer: dict[str, Any]) -> list[dict[str, Any]]:
                                 (uid, _now(), _now(), uid),
             ).fetchall()
     result = [dict(r) for r in rows]
+    if result:
+        with connect() as conn:
+            dismissals = {
+                row["announcement_id"]: row["dismissed_at"]
+                for row in conn.execute(
+                    f"""
+                    SELECT announcement_id, dismissed_at FROM announcement_dismissals
+                    WHERE user_id = ? AND announcement_id IN ({','.join('?' * len(result))})
+                    """,
+                    [uid, *[item["id"] for item in result]],
+                )
+            }
+            for item in result:
+                item["department_ids"] = [
+                    row["department_id"]
+                    for row in conn.execute(
+                        "SELECT department_id FROM announcement_departments WHERE announcement_id = ?",
+                        (item["id"],),
+                    )
+                ]
+                item["user_ids"] = [
+                    row["user_id"]
+                    for row in conn.execute(
+                        "SELECT user_id FROM announcement_users WHERE announcement_id = ?",
+                        (item["id"],),
+                    )
+                ]
+        for item in result:
+            item["dismissed_at"] = dismissals.get(item["id"])
     if viewer.get("role") == "super_admin":
         for item in result:
             item["recipient_stats"] = announcement_recipient_stats(item["id"])
     return result
+
+
+def dismiss_announcement(announcement_id: str, user_id: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO announcement_dismissals (announcement_id, user_id, dismissed_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(announcement_id, user_id)
+            DO UPDATE SET dismissed_at = excluded.dismissed_at
+            """,
+            (announcement_id, user_id, _now()),
+        )
 
 
 def acknowledge_announcement(announcement_id: str, user_id: str) -> bool:

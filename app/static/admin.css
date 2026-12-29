@@ -266,6 +266,46 @@
   padding: .55rem .7rem;
 }
 
+.authorized-email-list {
+  display: grid;
+  gap: .55rem;
+  max-height: 420px;
+  margin-top: .9rem;
+  overflow: auto;
+}
+.authorized-email-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(130px, .7fr) auto;
+  align-items: center;
+  gap: .65rem;
+  padding: .65rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-elev);
+}
+.authorized-email-row > div:first-child {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+.authorized-email-row > div:first-child strong { overflow-wrap: anywhere; }
+.authorized-email-row label {
+  display: grid;
+  gap: .25rem;
+  color: var(--muted);
+  font-size: .72rem;
+}
+.authorized-email-row select {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: .45rem;
+  background: var(--bg-soft);
+  color: var(--ink);
+}
+
 .pw-wrap {
   display: flex;
   align-items: center;
@@ -562,6 +602,7 @@
 
 @media (max-width: 800px) {
   .admin-shell { grid-template-columns: 1fr; }
+  .authorized-email-row { grid-template-columns: minmax(0, 1fr); }
   .admin-rail {
     position: relative;
     height: auto;

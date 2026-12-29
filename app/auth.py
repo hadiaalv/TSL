@@ -21,6 +21,11 @@ PUBLIC_EXACT = {
     "/login",
     "/api/auth/login",
     "/api/auth/logout",
+    "/api/auth/register",
+    "/api/auth/verify-email",
+    "/api/auth/resend-verification",
+    "/api/auth/forgot-password",
+    "/api/auth/reset-password",
     "/api/health",
     "/api/whatsapp/webhook",
     "/api/slack/callback",
@@ -62,6 +67,11 @@ def current_user(request: Request) -> Optional[dict[str, Any]]:
     ) and _local_auth_bypass_allowed(request):
         user = db.get_user_by_username(settings.auth_username)
     if not user or user.get("status") != "active":
+        return None
+    if user.get("email") and (
+        not user.get("email_verified")
+        or not db.is_email_authorized(str(user["email"]))
+    ):
         return None
     return user
 

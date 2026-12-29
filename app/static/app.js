@@ -1,6 +1,35 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 const json = (method, body) => ({ method, body: JSON.stringify(body || {}) });
+const taskChecklistDrafts = { quick: [], board: [] };
+
+function renderChecklistDraft(kind) {
+  const list = $(`#${kind}-task-checklist-list`);
+  if (!list) return;
+  list.innerHTML = taskChecklistDrafts[kind].map((label, index) => `
+    <li><span>${esc(label)}</span><button type="button" class="ghost mini" data-checklist-draft-remove="${index}" aria-label="Remove checklist item" ${taskChecklistDrafts[kind].length < 2 ? "disabled" : ""}>Remove</button></li>
+  `).join("");
+  list.querySelectorAll("[data-checklist-draft-remove]").forEach((button) => {
+    button.addEventListener("click", () => {
+      taskChecklistDrafts[kind].splice(Number(button.dataset.checklistDraftRemove), 1);
+      renderChecklistDraft(kind);
+    });
+  });
+}
+
+function addChecklistDraftItem(kind) {
+  const input = $(`#${kind}-task-checklist-input`);
+  const label = input?.value.trim();
+  if (!label) {
+    input?.focus();
+    return false;
+  }
+  taskChecklistDrafts[kind].push(label);
+  input.value = "";
+  renderChecklistDraft(kind);
+  input.focus();
+  return true;
+}
 
 let history = [];
 let businessesCache = [];
@@ -1077,6 +1106,9 @@ function boardStatus(status) {
 
 function renderBoardTask(task) {
   const commentsId = `task-comments-${task.id}`;
+  const canCheckChecklist = currentCanManage
+    || currentCanManageTasks
+    || (task.assignee_ids || []).includes(currentUserId);
   return `<article class="board-task" draggable="true" data-task-id="${esc(task.id)}">
     <h4>${esc(task.title)}</h4>
     <div class="board-task-meta">
@@ -1084,6 +1116,9 @@ function renderBoardTask(task) {
       ${task.deadline ? `<span>Due ${esc(task.deadline.slice(0, 10))}</span>` : ""}
       ${taskTimerMarkup(task)}
     </div>
+    ${task.checklist?.length ? `<ul class="board-task-checklist">${task.checklist.map((item, index) => `
+      <li><label><input type="checkbox" data-board-check="${index}" ${item.done || item.checked ? "checked" : ""} ${canCheckChecklist ? "" : "disabled"} />
+        <span>${esc(item.text || item.label)}</span></label></li>`).join("")}</ul>` : ""}
     ${task.notes ? `<p class="muted">${esc(task.notes)}</p>` : ""}
     <label class="task-status-control">Status
       <select data-task-status="${esc(task.id)}" aria-label="Change status">
@@ -1214,6 +1249,28 @@ function bindBoardInteractions() {
     column.addEventListener("dragover", (event) => {
       event.preventDefault();
       event.dataTransfer.dropEffect = "move";
+    });
+    columns.querySelectorAll("[data-board-check]").forEach((box) => {
+      box.addEventListener("change", async () => {
+        const task = boardTasks.find((item) => item.id === box.closest("[data-task-id]")?.dataset.taskId);
+        if (!task) return;
+        const checklist = (task.checklist || []).map((item, index) => ({
+          text: item.text || item.label,
+          done: index === Number(box.dataset.boardCheck) ? box.checked : Boolean(item.done || item.checked),
+        }));
+        box.disabled = true;
+        try {
+          await api(`/api/tasks/${encodeURIComponent(task.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ checklist }),
+          });
+          await Promise.all([loadBoard(activeBoard), refreshTasks(), refreshBrief()]);
+        } catch (error) {
+          box.checked = !box.checked;
+          $("#board-status").textContent = `Could not update checklist: ${error.message}`;
+          box.disabled = false;
+        }
+      });
     });
     column.addEventListener("drop", async (event) => {
       event.preventDefault();
@@ -1810,6 +1867,9 @@ async function openTaskModal(defaultBusinessId = "") {
   updateCreativeTargetVisibility();
   $("#quick-task-name").value = "";
   $("#quick-task-due").value = "";
+  taskChecklistDrafts.quick = [];
+  renderChecklistDraft("quick");
+  $("#quick-task-checklist-input").value = "";
   if (creativesInput) creativesInput.value = "0";
   $("#quick-task-error").textContent = "";
   $("#quick-task-modal").classList.remove("hidden");
@@ -2675,6 +2735,9 @@ function attachGlobalHandlers() {
     submit.disabled = true;
     $("#board-status").textContent = "Adding card…";
     try {
+      if (!taskChecklistDrafts.board.length) {
+        throw new Error("Add at least one checklist item before creating this task.");
+      }
       await api("/api/tasks", {
         method: "POST",
         body: JSON.stringify({
@@ -2682,6 +2745,7 @@ function attachGlobalHandlers() {
           title: $("#board-task-title").value.trim(),
           owner: $("#board-task-owner").value,
           deadline: $("#board-task-due").value || null,
+          checklist: taskChecklistDrafts.board.map((text) => ({ text, done: false })),
           category: "other",
           status: "open",
           source: "board",
@@ -2692,6 +2756,9 @@ function attachGlobalHandlers() {
       });
       $("#board-task-title").value = "";
       $("#board-task-due").value = "";
+      taskChecklistDrafts.board = [];
+      renderChecklistDraft("board");
+      $("#board-task-checklist-input").value = "";
       $("#board-task-approver").value = "";
       $("#board-task-requires-approval").checked = false;
       $("#board-task-approver-user").value = "";
@@ -2760,12 +2827,16 @@ function attachGlobalHandlers() {
     save.disabled = true;
     $("#quick-task-error").textContent = "";
     try {
+      if (!taskChecklistDrafts.quick.length) {
+        throw new Error("Add at least one checklist item before creating this task.");
+      }
       await api("/api/tasks", {
         method: "POST",
         body: JSON.stringify({
           business_id: $("#quick-task-brand").value,
           title: $("#quick-task-name").value.trim(),
           deadline: $("#quick-task-due").value || null,
+          checklist: taskChecklistDrafts.quick.map((text) => ({ text, done: false })),
           department_id: $("#quick-task-department")?.value || null,
           status: "open",
           category: "other",
@@ -2777,6 +2848,7 @@ function attachGlobalHandlers() {
           creatives_required: Number($("#quick-task-creatives-required")?.value || 0),
         }),
       });
+
       $("#quick-task-modal").classList.add("hidden");
       await Promise.all([refreshTasks(), refreshBrief(), refreshActivity()]);
       $("#quick-task-approver").value = "";
@@ -2790,6 +2862,19 @@ function attachGlobalHandlers() {
       save.disabled = false;
     }
   });
+  for (const kind of ["quick", "board"]) {
+    $(`#${kind}-task-checklist-add`)?.addEventListener("click", () => {
+      if (!addChecklistDraftItem(kind)) {
+        setStatus("Checklist items cannot be blank.");
+      }
+    });
+    $(`#${kind}-task-checklist-input`)?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        addChecklistDraftItem(kind);
+      }
+    });
+  }
 
   $("#calendar-open")?.addEventListener("click", () => {
     refreshEvents().catch((error) => setStatus(`Could not refresh events: ${error.message}`));

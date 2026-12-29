@@ -343,6 +343,12 @@ function renderUsers(users) {
         ? `<span class="badge on">Google on</span>`
         : `<span class="badge off">Google off</span>`;
       const statusCls = u.status === "active" ? "on" : "off";
+      const accountControl = u.status === "pending_verification"
+        ? `<div class="user-control"><span>Account</span><strong>Verification pending</strong></div>`
+        : `<label class="user-control"><span>Account</span><select data-field="status">
+          <option value="active" ${u.status === "active" ? "selected" : ""}>Active</option>
+          <option value="disabled" ${u.status === "disabled" ? "selected" : ""}>Deactivated</option>
+        </select></label>`;
       return `<div class="user-row" data-id="${escapeHtml(u.id)}">
         <div class="user-ident">
           <div class="row-title">${escapeHtml(u.username)}</div>
@@ -356,12 +362,9 @@ function renderUsers(users) {
             })
             .join("")}
         </select></label>
-        <label class="user-control"><span>Account</span><select data-field="status">
-          <option value="active" ${u.status === "active" ? "selected" : ""}>Active</option>
-          <option value="disabled" ${u.status === "disabled" ? "selected" : ""}>Deactivated</option>
-        </select></label>
+        ${accountControl}
         <label class="user-control user-password"><span>Reset password</span><input data-field="password" type="password" minlength="8" autocomplete="new-password" placeholder="Leave blank to keep" aria-label="Set a new password" /></label>
-        <div class="user-status"><span class="badge ${statusCls}">${u.status === "active" ? "Active" : "Deactivated"}</span>${google}</div>
+        <div class="user-status"><span class="badge ${statusCls}">${u.status === "active" ? "Active" : u.status === "pending_verification" ? "Verification pending" : "Deactivated"}</span>${google}</div>
         <div class="user-actions">
           <button type="button" class="ghost save-btn" data-save>Save</button>
           ${
@@ -379,13 +382,14 @@ function renderUsers(users) {
       const row = btn.closest(".user-row");
       const id = row.dataset.id;
       const role = row.querySelector('[data-field="role"]').value;
-      const status = row.querySelector('[data-field="status"]').value;
+      const statusControl = row.querySelector('[data-field="status"]');
+      const status = statusControl ? statusControl.value : null;
       const display_name = row.querySelector('[data-field="display_name"]').value.trim();
       const password = row.querySelector('[data-field="password"]').value;
       try {
         await api(`/api/admin/users/${id}`, {
           method: "PATCH",
-          body: JSON.stringify({ role, status, display_name, ...(password ? { password } : {}) }),
+          body: JSON.stringify({ role, ...(status ? { status } : {}), display_name, ...(password ? { password } : {}) }),
         });
         await refresh();
       } catch (e) {
@@ -531,6 +535,7 @@ function paint() {
 async function refresh() {
   overview = await api("/api/admin/overview");
   paint();
+  await renderAuthorizedEmails();
 }
 
 document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -579,72 +584,90 @@ $("#task-reminder-form").addEventListener("submit", async (event) => {
   }
 });
 
-document.querySelectorAll(".pw-toggle").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const input = document.getElementById(btn.dataset.target);
-    if (!input) return;
-    const show = input.type === "password";
-    input.type = show ? "text" : "password";
-    btn.textContent = show ? "Hide" : "Show";
-    btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
-  });
-});
-
-$("#create-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const form = e.currentTarget;
-  if (form.dataset.submitting === "true") return;
-  form.dataset.submitting = "true";
-  const msg = $("#create-msg");
-  const save = $("#c-save");
-  const pw = $("#c-password").value;
-  const pw2 = $("#c-password2").value;
-  msg.className = "form-msg";
-  if (pw !== pw2) {
-    msg.textContent = "Passwords do not match.";
-    msg.classList.add("err");
-    delete form.dataset.submitting;
-    return;
-  }
-  if (pw.length < 8) {
-    msg.textContent = "Password must be at least 8 characters.";
-    msg.classList.add("err");
-    delete form.dataset.submitting;
-    return;
-  }
-  save.disabled = true;
-  save.textContent = "Creating…";
-  msg.textContent = "Creating…";
+async function renderAuthorizedEmails() {
+  const root = $("#authorized-email-list");
+  if (!root) return;
+  root.innerHTML = `<p class="muted">Loading authorized emails…</p>`;
   try {
-    const result = await api("/api/admin/users", {
+    const result = await api("/api/admin/authorized-emails");
+    const emails = result.emails || [];
+    root.innerHTML = emails.length ? emails.map((item) => `
+      <article class="authorized-email-row" data-email="${escapeHtml(item.email)}">
+        <div><strong>${escapeHtml(item.email)}</strong><span class="badge ${item.status === "approved" ? "on" : item.status === "deactivated" ? "off" : "warn"}">${escapeHtml(item.status)}</span></div>
+        <label>Status
+          <select data-email-status aria-label="Status for ${escapeHtml(item.email)}">
+            ${["pending", "approved", "deactivated"].map((status) => `<option value="${status}" ${status === item.status ? "selected" : ""}>${status}</option>`).join("")}
+          </select>
+        </label>
+        <div class="user-actions">
+          <button type="button" class="ghost" data-email-save>Save</button>
+          <button type="button" class="danger-btn" data-email-remove>Remove</button>
+        </div>
+      </article>`).join("") : `<p class="muted">No company emails have been added.</p>`;
+    root.querySelectorAll("[data-email-save]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const row = button.closest("[data-email]");
+        button.disabled = true;
+        try {
+          await api(`/api/admin/authorized-emails/${encodeURIComponent(row.dataset.email)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ status: row.querySelector("[data-email-status]").value }),
+          });
+          showAdminToast("Authorized email updated");
+          await renderAuthorizedEmails();
+        } catch (error) {
+          showAdminToast(error.message, "error");
+        } finally {
+          button.disabled = false;
+        }
+      });
+    });
+    root.querySelectorAll("[data-email-remove]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const row = button.closest("[data-email]");
+        if (!window.confirm(`Remove ${row.dataset.email} from the company email allowlist?`)) return;
+        button.disabled = true;
+        try {
+          await api(`/api/admin/authorized-emails/${encodeURIComponent(row.dataset.email)}`, { method: "DELETE" });
+          await renderAuthorizedEmails();
+        } catch (error) {
+          showAdminToast(error.message, "error");
+          button.disabled = false;
+        }
+      });
+    });
+  } catch (error) {
+    root.innerHTML = `<p class="form-msg err" role="alert">Could not load email authorization: ${escapeHtml(error.message)}</p>`;
+  }
+}
+
+$("#authorize-email-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const message = $("#authorized-email-msg");
+  const save = $("#authorized-email-save");
+  message.className = "form-msg";
+  message.textContent = "";
+  save.disabled = true;
+  save.textContent = "Adding…";
+  try {
+    await api("/api/admin/authorized-emails", {
       method: "POST",
       body: JSON.stringify({
-        username: $("#c-username").value.trim(),
-        display_name: $("#c-display").value.trim(),
-        password: pw,
-        role: $("#c-role").value,
+        email: $("#authorized-email-input").value.trim(),
+        status: $("#authorized-email-status").value,
       }),
     });
     form.reset();
-    document.querySelectorAll(".pw-toggle").forEach((b) => {
-      b.textContent = "Show";
-    });
-    msg.textContent = result.warning || "User created.";
-    msg.classList.add(result.warning ? "err" : "ok");
-    setView("users");
-    try {
-      await refresh();
-    } catch (error) {
-      msg.textContent = `User created, but the users list could not be refreshed: ${error.message}`;
-      msg.className = "form-msg err";
-    }
-  } catch (err) {
-    msg.textContent = err.message;
-    msg.classList.add("err");
+    message.textContent = "Company email added.";
+    message.classList.add("ok");
+    await renderAuthorizedEmails();
+  } catch (error) {
+    message.textContent = error.message;
+    message.classList.add("err");
   } finally {
     save.disabled = false;
-    save.textContent = "Create user";
-    delete form.dataset.submitting;
+    save.textContent = "Add email";
   }
 });
 

@@ -27,7 +27,12 @@
   const root = () => document.getElementById("dashboard-root");
   const text = (value) => esc(String(value ?? ""));
   const num = (value) => Number(value || 0);
+  const PRIORITY_ORDER = { P0: 0, P1: 1, P2: 2, P3: 3 };
+  const PRIORITY_LABEL = { P0: "Critical", P1: "High", P2: "Medium", P3: "Low" };
   let generation = 0;
+  let countdownTimer = null;
+  let priorityQueue = [];
+  let priorityQueueIndex = 0;
 
   const ICONS = {
     users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
@@ -66,7 +71,14 @@
     if (!target) return;
     try {
       const html = await loader();
-      if (mine === generation) target.innerHTML = html;
+      if (mine === generation) {
+        target.innerHTML = html;
+        if (id === "reminders") {
+          target.querySelectorAll("[data-open-dash-task]").forEach((button) => {
+            button.addEventListener("click", () => openDashboardTask(button.dataset.openDashTask));
+          });
+        }
+      }
     } catch (error) {
       if (mine !== generation) return;
       target.innerHTML = `<div class="dash-error"><span>${text(error.message || "Could not load this section.")}</span><button type="button" class="ghost" data-retry="${id}">Retry</button></div>`;
@@ -269,7 +281,178 @@
     const name = me?.display_name || me?.username || "";
     const date = new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
     return `<div class="dash-head"><div><span class="eyebrow">${text(ROLE_TITLES[role] || "Overview")}</span><h2>${text(greeting(name))}</h2><p>${text(date)}</p></div>${quickActions(role)}</div>
+      <div id="dash-announcements"></div>
       <div class="kpi-grid" id="dash-kpis">${Array.from({ length: 4 }, () => '<div class="kpi kpi-loading"><span></span><span></span></div>').join("")}</div>`;
+  }
+
+  function taskDueAt(task) {
+    const value = task.due_at || task.deadline;
+    if (!value) return "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return `${value}T23:59:59+05:00`;
+    return value;
+  }
+
+  function remainingTime(value) {
+    const due = new Date(value).getTime();
+    if (!Number.isFinite(due)) return "No deadline";
+    const delta = due - Date.now();
+    const minutes = Math.ceil(Math.abs(delta) / 60000);
+    const days = Math.floor(minutes / 1440);
+    const hours = Math.floor((minutes % 1440) / 60);
+    const remainder = minutes % 60;
+    let duration;
+    if (days) duration = `${days}d${hours ? ` ${hours}h` : ""}`;
+    else if (minutes >= 60) duration = `${Math.floor(minutes / 60)}h${remainder ? ` ${remainder}m` : ""}`;
+    else duration = `${Math.max(1, minutes)}m`;
+    return delta < 0 ? `Overdue by ${duration}` : `Due in ${duration}`;
+  }
+
+  function updateCountdowns() {
+    document.querySelectorAll("[data-countdown]").forEach((element) => {
+      element.textContent = remainingTime(element.dataset.countdown);
+      element.classList.toggle("dash-due-over", element.textContent.startsWith("Overdue"));
+    });
+  }
+
+  function openDashboardTask(taskId) {
+    if (!taskId || !window.TSLWorkspace?.openTask) return;
+    window.TSLWorkspace.openTask(taskId).catch((error) => {
+      window.setStatus?.(`Could not open task: ${error.message}`);
+    });
+  }
+
+  function sortTasksByPriorityAndDue(tasks) {
+    return [...tasks].sort((a, b) => {
+      const priorityDifference = (PRIORITY_ORDER[a.priority] ?? 99) - (PRIORITY_ORDER[b.priority] ?? 99);
+      if (priorityDifference) return priorityDifference;
+      const aDue = new Date(taskDueAt(a) || "9999-12-31").getTime();
+      const bDue = new Date(taskDueAt(b) || "9999-12-31").getTime();
+      return aDue - bDue;
+    });
+  }
+
+  function renderReminders(tasks) {
+    const reminders = sortTasksByPriorityAndDue(tasks.filter((task) =>
+      !["done", "cancelled"].includes(task.status) && taskDueAt(task),
+    )).slice(0, 10);
+    if (!reminders.length) return empty("No open tasks have a due date.");
+    return `<ul class="dash-reminders">${reminders.map((task) => {
+      const dueAt = taskDueAt(task);
+      const assignees = (task.assignees || []).map((person) => person.display_name).filter(Boolean).join(", ");
+      return `<li><button type="button" class="dash-reminder-task" data-open-dash-task="${text(task.id)}">
+        <strong>${text(task.title)}</strong><span>${text(task.business_name || "Workspace")} · ${text(assignees || task.owner || "Unassigned")}</span>
+      </button><div class="dash-reminder-meta"><span class="dash-priority-tag" data-priority="${text(task.priority)}">${text(PRIORITY_LABEL[task.priority] || task.priority)}</span>
+        <time data-countdown="${text(dueAt)}">${text(remainingTime(dueAt))}</time></div></li>`;
+    }).join("")}</ul>`;
+  }
+
+  function renderPinnedAnnouncements(items, error = "") {
+    const target = document.getElementById("dash-announcements");
+    if (!target) return;
+    const pinned = items.filter((item) => Boolean(item.pinned) && !item.dismissed_at);
+    const canManage = currentUserRole === "super_admin"
+      || Boolean(window.TSLCurrentUser?.is_department_lead);
+    target.innerHTML = `<section class="dash-announcements" aria-labelledby="dash-announcements-title">
+      <header><div><h3 id="dash-announcements-title">Pinned announcements</h3><p>Important updates for your workspace</p></div>
+        ${canManage ? '<a class="text-link" href="#announcements">Manage announcements</a>' : ""}
+      </header>
+      ${error ? `<p class="dash-announcement-error" role="alert">Could not load announcements: ${text(error)}</p>` : pinned.length ? `<div class="dash-announcement-list">${pinned.map((item) => `
+        <article class="dash-announcement">
+          <div class="dash-announcement-title"><span class="dash-pinned-badge">Pinned</span><h4>${text(item.title)}</h4></div>
+          <p>${text(item.content || "No summary provided.")}</p>
+          <footer><span>By ${text(item.author_name || "Unknown")} · ${text(formatTimestamp(item.created_at))}</span>
+            <button type="button" class="ghost mini" data-dismiss-announcement="${text(item.id)}">Dismiss</button></footer>
+        </article>`).join("")}</div>` : `<p class="dash-announcement-empty">${canManage ? "No pinned announcements. Create or pin one from Announcements." : "No pinned announcements right now."}</p>`}
+    </section>`;
+    target.querySelectorAll("[data-dismiss-announcement]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          await api(`/api/announcements/${encodeURIComponent(button.dataset.dismissAnnouncement)}/dismiss`, { method: "POST" });
+          renderPinnedAnnouncements(items.map((item) => item.id === button.dataset.dismissAnnouncement
+            ? { ...item, dismissed_at: new Date().toISOString() }
+            : item));
+        } catch (error) {
+          button.disabled = false;
+          const message = document.createElement("span");
+          message.className = "dash-announcement-error";
+          message.setAttribute("role", "alert");
+          message.textContent = `Could not dismiss: ${error.message}`;
+          button.closest("footer")?.append(message);
+        }
+      });
+    });
+  }
+
+  function renderPriorityCard(tasks) {
+    const target = document.querySelector("#dash-kpis .kpi");
+    if (!target) return;
+    const open = tasks.filter((task) =>
+      !["done", "cancelled"].includes(task.status)
+      && task.triage_status !== "pending"
+      && ["P0", "P1"].includes(task.priority),
+    );
+    const ordered = sortTasksByPriorityAndDue(open);
+    const bestPriority = ordered[0]?.priority;
+    priorityQueue = ordered.filter((task) => task.priority === bestPriority);
+    priorityQueueIndex = priorityQueue.length ? priorityQueueIndex % priorityQueue.length : 0;
+    const task = priorityQueue[priorityQueueIndex];
+    if (!task) {
+      target.outerHTML = `<div class="kpi priority-task-card priority-task-empty">
+        <div class="priority-task-heading"><span class="kpi-label">Priority Task</span><span class="priority-task-badge">Priority</span></div>
+        <strong>No critical or high-priority open tasks</strong><span class="kpi-sub">Open tasks will appear here.</span>
+      </div>`;
+      return;
+    }
+    const assignees = (task.assignees || []).map((person) => person.display_name).filter(Boolean).join(", ");
+    const dueAt = taskDueAt(task);
+    target.outerHTML = `<div class="kpi priority-task-card" data-priority-card-open="${text(task.id)}">
+      <div class="priority-task-heading"><span class="kpi-label">Priority Task</span>
+        <span class="priority-task-badge">${text(PRIORITY_LABEL[task.priority])}</span></div>
+      <button type="button" class="priority-task-title" data-priority-open="${text(task.id)}">${text(task.title)}</button>
+      <div class="priority-task-meta"><span>${text(task.business_name || "Workspace")}</span><span>Owner: ${text(assignees || task.owner || "Unassigned")}</span></div>
+      <div class="priority-task-footer"><time ${dueAt ? `data-countdown="${text(dueAt)}"` : ""}>${dueAt ? text(remainingTime(dueAt)) : "No deadline"}</time>
+        ${priorityQueue.length > 1 ? `<span class="priority-queue-controls"><span>${priorityQueueIndex + 1} of ${priorityQueue.length}</span>
+          <button type="button" data-priority-step="-1" aria-label="Previous priority task">‹</button><button type="button" data-priority-step="1" aria-label="Next priority task">›</button></span>` : ""}
+      </div>
+    </div>`;
+    document.querySelector("[data-priority-open]")?.addEventListener("click", (event) => {
+      openDashboardTask(event.currentTarget.dataset.priorityOpen);
+    });
+    document.querySelector("[data-priority-card-open]")?.addEventListener("click", (event) => {
+      if (!event.target.closest("button")) openDashboardTask(event.currentTarget.dataset.priorityCardOpen);
+    });
+    document.querySelectorAll("[data-priority-step]").forEach((button) => {
+      button.addEventListener("click", () => {
+        priorityQueueIndex = (priorityQueueIndex + Number(button.dataset.priorityStep) + priorityQueue.length) % priorityQueue.length;
+        renderPriorityCard(tasks);
+      });
+    });
+  }
+
+  async function renderTopWidgets(mine) {
+    const [tasksResult, announcementsResult] = await Promise.allSettled([
+      api("/api/tasks?open_only=true&limit=1000"),
+      api("/api/announcements"),
+    ]);
+    if (mine !== generation) return;
+    const tasks = tasksResult.status === "fulfilled" ? tasksResult.value : [];
+    if (currentUserRole === "super_admin") {
+      if (tasksResult.status === "fulfilled") renderPriorityCard(tasks);
+      else {
+        const target = document.querySelector("#dash-kpis .kpi");
+        if (target) target.outerHTML = `<div class="kpi priority-task-card priority-task-empty" role="alert">Could not load priority tasks: ${text(tasksResult.reason.message)}</div>`;
+      }
+    }
+    const announcements = announcementsResult.status === "fulfilled" ? announcementsResult.value : [];
+    renderPinnedAnnouncements(announcements, announcementsResult.status === "rejected" ? announcementsResult.reason.message : "");
+    fill("reminders", async () => {
+      if (tasksResult.status !== "fulfilled") throw tasksResult.reason;
+      return renderReminders(tasks);
+    });
+    updateCountdowns();
+    window.clearInterval(countdownTimer);
+    countdownTimer = window.setInterval(updateCountdowns, 60_000);
   }
 
   async function renderSuper() {
@@ -277,6 +460,7 @@
     body.insertAdjacentHTML(
       "beforeend",
       `<div class="dash-grid">
+        ${panel("reminders", "Reminders", { wide: true, subtitle: "Priority first, then nearest due time" })}
         ${panel("tasks", "Task status", { subtitle: "Organization-wide" })}
         ${panel("attendance", "Today's attendance", { subtitle: "Server-confirmed" })}
         ${panel("workload", "Brand workload", { wide: true, action: '<a class="text-link" href="#brands">All brands</a>' })}
@@ -285,21 +469,19 @@
         ${panel("activity", "Recent activity", { wide: true })}
       </div>`,
     );
-    const [brief, overview, today] = await Promise.allSettled([
+    const [brief, today] = await Promise.allSettled([
       api("/api/brief"),
-      api("/api/admin/overview"),
       api("/api/attendance/today"),
     ]);
     const s = brief.status === "fulfilled" ? brief.value.summary : {};
-    const stats = overview.status === "fulfilled" ? overview.value.stats : {};
     const att = today.status === "fulfilled" ? today.value : null;
     document.getElementById("dash-kpis").innerHTML = [
       kpi({
-        label: "Employees",
-        value: overview.status === "fulfilled" ? num(stats.users_active) : "—",
-        sub: overview.status === "fulfilled" ? `${num(stats.users_total)} total` : "Metrics unavailable · open Admin",
-        icon: "users",
-        href: "/admin",
+      label: "Priority Task",
+      value: "Loading…",
+      sub: "Highest-priority open work",
+      tone: "kpi-danger",
+      icon: "alert",
       }),
       kpi({ label: "Open tasks", value: num(s.open_tasks), sub: `${num(s.due_today)} due today`, icon: "list", href: "#tasks/all" }),
       kpi({ label: "Completed", value: num(s.completed_tasks), icon: "check" }),
@@ -335,6 +517,7 @@
     body.insertAdjacentHTML(
       "beforeend",
       `<div class="dash-grid">
+        ${panel("reminders", "Reminders", { wide: true, subtitle: "Priority first, then nearest due time" })}
         ${panel("attention", "Tasks requiring attention", { wide: true, subtitle: "Overdue and due today" })}
         ${myAttendanceCard()}
         ${panel("departments", "Department progress")}
@@ -382,6 +565,7 @@
     body.insertAdjacentHTML(
       "beforeend",
       `<div class="dash-grid">
+        ${panel("reminders", "Reminders", { wide: true, subtitle: "Priority first, then nearest due time" })}
         ${myAttendanceCard()}
         ${panel("mine", "My tasks", { wide: true, subtitle: "Soonest deadline first", action: '<a class="text-link" href="#tasks/mine">View all</a>' })}
         ${panel("notifications", "Recent notifications")}
@@ -441,6 +625,7 @@
       if (role === "super_admin") await renderSuper();
       else if (role === "admin") await renderAdmin();
       else await renderOperator();
+      await renderTopWidgets(mine);
     } catch (error) {
       if (mine === generation) {
         target.insertAdjacentHTML("beforeend", `<div class="dash-error" role="alert">${text(error.message)}</div>`);

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css?v=20261216-admin-notifications1" />
-  <link rel="stylesheet" href="/static/admin.css?v=20261216-user-layout1" />
+  <link rel="stylesheet" href="/static/admin.css?v=20261228-email-allowlist1" />
   <link rel="stylesheet" href="/static/corporate.css?v=20261216-brand-checklists1" />
   <link rel="icon" type="image/png" href="/public/logo.png" />
   <link rel="apple-touch-icon" href="/public/logo.png" />
@@ -89,40 +89,26 @@
               <div class="panel-head user-create-heading">
                 <div>
                   <span class="eyebrow">Access control</span>
-                  <h2>Create a team account</h2>
-                  <p class="muted">Give each employee a secure, individual sign-in with the right level of access.</p>
+                  <h2>Authorized company emails</h2>
+                  <p class="muted">Employees set their own passwords after their email is approved and verified.</p>
                 </div>
-                <span class="secure-account-badge">Secure setup</span>
+                <span class="secure-account-badge">Email verification</span>
               </div>
-              <form id="create-form" class="create-grid">
-                <label>Username <input id="c-username" required maxlength="80" autocomplete="username" placeholder="e.g. amina.khan" /></label>
-                <label>Display name <input id="c-display" maxlength="120" autocomplete="name" placeholder="Name shown in the workspace" /></label>
-                <label class="pw-field">
-                  Password
-                  <div class="pw-wrap">
-                    <input id="c-password" type="password" required minlength="8" autocomplete="new-password" />
-                    <button type="button" class="pw-toggle" data-target="c-password" aria-label="Show password">Show</button>
-                  </div>
-                  <small class="field-help">Use at least 8 characters. Passwords are never shown after creation.</small>
+              <form id="authorize-email-form" class="create-grid">
+                <label>Company email
+                  <input id="authorized-email-input" type="email" required maxlength="254" autocomplete="off" placeholder="name@company.com" />
                 </label>
-                <label class="pw-field">
-                  Repeat password
-                  <div class="pw-wrap">
-                    <input id="c-password2" type="password" required minlength="8" autocomplete="new-password" />
-                    <button type="button" class="pw-toggle" data-target="c-password2" aria-label="Show password">Show</button>
-                  </div>
-                </label>
-                <label class="role-field">Access role
-                  <select id="c-role" aria-describedby="role-help">
-                    <option value="operator">Operator · standard team access</option>
-                    <option value="admin">Admin · department management</option>
-                    <option value="super_admin">Super admin · full workspace access</option>
+                <label>Initial access
+                  <select id="authorized-email-status">
+                    <option value="pending">Pending approval</option>
+                    <option value="approved">Approved</option>
+                    <option value="deactivated">Deactivated</option>
                   </select>
-                  <small class="field-help" id="role-help">Choose the minimum access this person needs. You can update it later.</small>
                 </label>
-                <button type="submit" id="c-save"><span>Create account</span><span aria-hidden="true">→</span></button>
+                <button type="submit" id="authorized-email-save">Add email</button>
               </form>
-              <p id="create-msg" class="form-msg" role="status" aria-live="polite"></p>
+              <p id="authorized-email-msg" class="form-msg" role="status" aria-live="polite"></p>
+              <div id="authorized-email-list" class="authorized-email-list" aria-live="polite"></div>
             </article>
 
             <article class="panel admin-panel grow">
@@ -197,6 +183,6 @@
   </div>
   <div id="admin-notification-toasts" class="notification-toasts" aria-live="polite" aria-atomic="false"></div>
 
-  <script src="/static/admin.js?v=20261216-notification-context1"></script>
+  <script src="/static/admin.js?v=20261228-email-allowlist1"></script>
 </body>
 </html>

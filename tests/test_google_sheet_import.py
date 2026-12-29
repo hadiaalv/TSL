@@ -199,6 +199,92 @@ class GoogleSheetImportTests(unittest.TestCase):
         self.assertEqual(row["planning_date_request"], "Need campaign copy")
         self.assertEqual(row["planning_request_status"], "Requested")
 
+    def test_parser_maps_source_verified_publishing_plan_columns(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Master Plan 26"
+        sheet.append([
+            "Brands",
+            "Graphics Checked By",
+            "New Year Sale",
+            "Graphics till Date",
+            "Planning till date",
+            "Status",
+            "Due Date For Planning",
+            "Planning Date Request",
+            "Planning Request Status",
+            "Creatives included in sale and launch plan",
+            "Due Date For Graphics",
+            "Graphics Date Request",
+            "Graphics Request Status",
+            "Upcoming Events",
+            "Extra Stories Required",
+            "Newsletters",
+            "Social Media Scheduling ",
+            "Due Date for Social Media Scheduling ",
+            "Delay in Scheduling Issue",
+            "Sale | New Collection",
+            "Pre-hype",
+            "Sale Stories",
+            "Sale Grid",
+            "Sale Banner",
+            "25 dec Stories",
+            "New Year Stories",
+            "Christmas Stories",
+        ])
+        sheet.append([
+            "North Star",
+            "Ayesha",
+            "Yes",
+            datetime(2026, 12, 7),
+            datetime(2026, 12, 8),
+            "Designing",
+            datetime(2026, 12, 9),
+            "Need campaign copy",
+            "Requested",
+            "Four sale creatives",
+            datetime(2026, 12, 10),
+            "Request graphics",
+            "In Progress",
+            "Winter launch",
+            "True",
+            "True",
+            datetime(2026, 12, 11),
+            datetime(2026, 12, 12),
+            "Waiting for final assets",
+            "Winter collection",
+            "True",
+            "True",
+            "False",
+            "True",
+            "False",
+            "True",
+            "False",
+        ])
+        output = BytesIO()
+        workbook.save(output)
+        workbook.close()
+
+        parsed = parse_master_plan(output.getvalue())
+
+        row = parsed["brands"][0]
+        self.assertEqual(row["graphics_checked_by"], "Ayesha")
+        self.assertEqual(row["new_year_sale"], "Yes")
+        self.assertEqual(row["planning_due_date_iso"], "2026-12-09")
+        self.assertEqual(row["creatives_included_in_sale_and_launch_plan"], "Four sale creatives")
+        self.assertEqual(row["graphics_date_request"], "Request graphics")
+        self.assertEqual(row["extra_stories_required"], "True")
+        self.assertEqual(row["newsletters"], "True")
+        self.assertEqual(row["social_media_scheduling_iso"], "2026-12-11")
+        self.assertEqual(row["sale_new_collection"], "Winter collection")
+        self.assertEqual(row["pre_hype"], "True")
+        self.assertEqual(row["sale_stories"], "True")
+        self.assertEqual(row["sale_grid"], "False")
+        self.assertEqual(row["sale_banner"], "True")
+        self.assertEqual(row["dec_25_stories"], "False")
+        self.assertEqual(row["new_year_stories"], "True")
+        self.assertEqual(row["christmas_stories"], "False")
+
     def test_sync_and_api_expose_master_plan_tracker_and_urgent_deadlines(self):
         workbook = Workbook()
         sheet = workbook.active

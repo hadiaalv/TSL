@@ -201,14 +201,13 @@
       <section id="brand-manual-view" class="page-view hidden">
         <div class="section-heading brand-manual-heading">
           <div><span class="eyebrow">Brand reference</span><h2 id="brand-manual-title">Brand Manual</h2>
-            <p id="brand-manual-sync-status" class="muted" role="status" aria-live="polite">Open the source document to view the latest content.</p></div>
+            <p id="brand-manual-sync-status" class="muted" role="status" aria-live="polite">Loading the full Brand Manual…</p></div>
           <div class="widget-actions">
-            <a id="brand-manual-open" class="primary-action" href="https://docs.google.com/document/d/171Gh2J5JFxVk0Wk6MSV-IM7VRCRgEHlBUEIhaOLKk6U/edit" target="_blank" rel="noopener noreferrer">Open Brand Manual</a>
-            <button id="brand-manual-sync" type="button" class="ghost sa-only hidden">Refresh brand tabs</button>
+            <button id="brand-manual-sync" type="button" class="ghost sa-only hidden">Sync content now</button>
           </div>
         </div>
         <article id="brand-manual-content" class="brand-manual-content">
-          <p>Brand Manual content is managed in Google Docs and is not copied into the dashboard.</p>
+          <p>The Brand Manual will appear here when the source document is available.</p>
         </article>
       </section>
 
@@ -455,6 +454,12 @@
         <input id="board-task-title" aria-label="Task title" placeholder="Add a card to this board…" maxlength="180" required />
         <select id="board-task-owner" aria-label="Assign to team member"></select>
         <input id="board-task-due" aria-label="Due date" type="date" />
+        <div class="task-checklist-create">
+          <label for="board-task-checklist-input">Checklist (required)</label>
+          <div><input id="board-task-checklist-input" maxlength="300" placeholder="Add a checklist item" />
+            <button type="button" class="ghost" id="board-task-checklist-add">Add item</button></div>
+          <ul id="board-task-checklist-list" aria-live="polite"></ul>
+        </div>
         <label class="approval-toggle"><input id="board-task-requires-approval" type="checkbox" /> Requires approval</label>
         <select id="board-task-approver-user" aria-label="Assign approval to" disabled><option value="">Select approver</option></select>
         <input id="board-task-approver" maxlength="160" placeholder="External approver (optional)" aria-label="External approver" />
@@ -595,6 +600,12 @@
       <label>Brand <select id="quick-task-brand" required></select></label>
       <label id="quick-task-department-label" class="admin-only hidden">Department <select id="quick-task-department"></select></label>
       <label>Due date <input id="quick-task-due" type="date" /></label>
+      <div class="task-checklist-create">
+        <label for="quick-task-checklist-input">Checklist (required)</label>
+        <div><input id="quick-task-checklist-input" maxlength="300" placeholder="Add a checklist item" />
+          <button type="button" class="ghost" id="quick-task-checklist-add">Add item</button></div>
+        <ul id="quick-task-checklist-list" aria-live="polite"></ul>
+      </div>
       <label id="quick-task-creatives-label" class="hidden">Number of Creatives Required <input id="quick-task-creatives-required" type="number" min="0" max="10000" value="0" /></label>
       <label class="approval-toggle"><input id="quick-task-requires-approval" type="checkbox" /> Requires approval</label>
       <label>Assign approval to <select id="quick-task-approver-user" disabled><option value="">Select approver</option></select></label>

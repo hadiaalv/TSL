@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from email.message import EmailMessage
+import hashlib
 import hmac
 import base64
 import json
@@ -9,11 +11,14 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
+import smtplib
+import ssl
 import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
+import secrets
 from typing import Any, MutableMapping, Optional
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -510,6 +515,7 @@ class TaskIn(BaseModel):
     owner: str = "me"
     priority: str = "P2"
     deadline: Optional[str] = None
+    due_at: Optional[str] = None
     status: str = "open"
     next_follow_up: Optional[str] = None
     waiting_on: str = ""
@@ -531,6 +537,7 @@ class TaskPatch(BaseModel):
     owner: Optional[str] = None
     priority: Optional[str] = None
     deadline: Optional[str] = None
+    due_at: Optional[str] = None
     deadline_change_reason: str = Field(default="", max_length=1000)
     status: Optional[str] = None
     next_follow_up: Optional[str] = None
@@ -579,7 +586,7 @@ class AnnouncementIn(BaseModel):
     title: str = Field(min_length=1, max_length=160)
     content: str = Field(default="", max_length=20000)
     importance: str = Field(default="normal", pattern=r"^(normal|important|critical)$")
-    audience: str = Field(default="all", pattern=r"^(all|departments|users)$")
+    audience: str = Field(default="all", pattern=r"^(all|leads|departments|users)$")
     department_ids: list[str] = Field(default_factory=list)
     user_ids: list[str] = Field(default_factory=list)
     attachment_url: str = Field(default="", max_length=2000)
@@ -628,6 +635,33 @@ class TaskTriageDecision(BaseModel):
 class LoginIn(BaseModel):
     username: str
     password: str
+
+
+class RegistrationIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=12, max_length=256)
+
+
+class AuthEmailIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class AuthTokenIn(BaseModel):
+    token: str = Field(min_length=32, max_length=200)
+
+
+class PasswordResetIn(AuthTokenIn):
+    password: str = Field(min_length=12, max_length=256)
+
+
+class AuthorizedEmailCreate(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    status: str = Field(default="pending", pattern=r"^(pending|approved|deactivated)$")
+
+
+class AuthorizedEmailPatch(BaseModel):
+    status: str = Field(pattern=r"^(pending|approved|deactivated)$")
 
 
 class AdminUserCreate(BaseModel):
@@ -679,6 +713,8 @@ def api_login(
     )
     lookup_ms = (time.perf_counter() - lookup_started) * 1000
 
+    if user and user.get("status") == "pending_verification":
+        raise HTTPException(403, "Verify your email address before signing in.")
     if not user or user.get("status") != "active":
         _log_slow_login(login_started, lookup_ms, 0)
         raise HTTPException(
@@ -697,6 +733,15 @@ def api_login(
         raise HTTPException(
             401,
             "Invalid username or password",
+        )
+
+    if user.get("email") and (
+        not user.get("email_verified")
+        or not db.is_email_authorized(str(user["email"]))
+    ):
+        raise HTTPException(
+            403,
+            "This account needs an approved, verified company email address.",
         )
 
     # Backfill role for older rows
@@ -719,6 +764,158 @@ def api_login(
         "ok": True,
         "user": auth.public_user(user),
     }
+
+
+def _clean_auth_email(value: str) -> str:
+    email = value.strip().casefold()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(422, "Enter a valid company email address.")
+    return email
+
+
+def _email_action_link(request: Request, path: str, token: str) -> str:
+    base_url = settings.public_base_url.rstrip("/")
+    if not base_url:
+        raise RuntimeError("Set PUBLIC_BASE_URL to send secure account links.")
+    parsed = urlparse(base_url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RuntimeError("PUBLIC_BASE_URL must use HTTPS.")
+    return f"{base_url}/login?{path}={token}"
+
+
+def _send_account_email(recipient: str, subject: str, action_url: str, action: str) -> None:
+    if not settings.email_smtp_host or not settings.email_smtp_from:
+        raise RuntimeError("Email delivery is not configured. Contact your Super Admin.")
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = settings.email_smtp_from
+    message["To"] = recipient
+    message.set_content(
+        f"Use the secure link below to {action}. The link expires in one hour.\n\n"
+        f"{action_url}\n\nIf you did not request this, you can ignore this message."
+    )
+    try:
+        if settings.email_smtp_ssl:
+            with smtplib.SMTP_SSL(
+                settings.email_smtp_host,
+                settings.email_smtp_port,
+                timeout=20,
+                context=ssl.create_default_context(),
+            ) as smtp:
+                if settings.email_smtp_username:
+                    smtp.login(settings.email_smtp_username, settings.email_smtp_password)
+                smtp.send_message(message)
+        else:
+            with smtplib.SMTP(
+                settings.email_smtp_host,
+                settings.email_smtp_port,
+                timeout=20,
+            ) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=ssl.create_default_context())
+                smtp.ehlo()
+                if settings.email_smtp_username:
+                    smtp.login(settings.email_smtp_username, settings.email_smtp_password)
+                smtp.send_message(message)
+    except (OSError, smtplib.SMTPException) as exc:
+        logging.getLogger(__name__).error("Account email delivery failed: %s", type(exc).__name__)
+        raise RuntimeError("The account email could not be sent. Try again later.") from exc
+
+
+def _issue_auth_email_token(user_id: str, purpose: str) -> str:
+    raw_token = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(
+        microsecond=0
+    ).isoformat().replace("+00:00", "Z")
+    db.create_auth_email_token(user_id, digest, purpose, expires_at)
+    return raw_token
+
+
+@app.post("/api/auth/register")
+def register_account(request: Request, body: RegistrationIn) -> dict[str, Any]:
+    email = _clean_auth_email(body.email)
+    if not db.is_email_authorized(email):
+        raise HTTPException(
+            403,
+            "Access is restricted to approved company accounts. Contact your Super Admin to authorize this email.",
+        )
+    try:
+        user = db.create_registered_user(
+            email,
+            body.name.strip(),
+            auth.hash_password(body.password),
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    token = _issue_auth_email_token(str(user["id"]), "verify_email")
+    try:
+        link = _email_action_link(request, "verify", token)
+        _send_account_email(
+            email,
+            "Verify your TSL workspace account",
+            link,
+            "verify your email address",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return {"ok": True, "message": "Check your email for a verification link."}
+
+
+@app.post("/api/auth/verify-email")
+def verify_account_email(body: AuthTokenIn) -> dict[str, Any]:
+    digest = hashlib.sha256(body.token.encode("ascii", errors="ignore")).hexdigest()
+    user = db.consume_email_verification_token(digest)
+    if not user:
+        raise HTTPException(400, "This verification link is invalid, expired, or no longer authorized.")
+    return {"ok": True, "message": "Email verified. You can now sign in."}
+
+
+@app.post("/api/auth/resend-verification")
+def resend_account_verification(request: Request, body: AuthEmailIn) -> dict[str, Any]:
+    email = _clean_auth_email(body.email)
+    user = db.get_user_by_username(email)
+    if user and user.get("status") == "pending_verification" and db.is_email_authorized(email):
+        token = _issue_auth_email_token(str(user["id"]), "verify_email")
+        try:
+            link = _email_action_link(request, "verify", token)
+            _send_account_email(
+                email,
+                "Verify your TSL workspace account",
+                link,
+                "verify your email address",
+            )
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+    return {"ok": True, "message": "If this email has a pending approved signup, a verification link has been sent."}
+
+
+@app.post("/api/auth/forgot-password")
+def request_password_reset(request: Request, body: AuthEmailIn) -> dict[str, Any]:
+    email = _clean_auth_email(body.email)
+    user = db.get_user_for_password_reset(email)
+    if user:
+        token = _issue_auth_email_token(str(user["id"]), "password_reset")
+        try:
+            link = _email_action_link(request, "reset", token)
+            _send_account_email(
+                email,
+                "Reset your TSL workspace password",
+                link,
+                "reset your password",
+            )
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+    return {"ok": True, "message": "If an active account uses that approved email, a password reset link has been sent."}
+
+
+@app.post("/api/auth/reset-password")
+def reset_account_password(body: PasswordResetIn) -> dict[str, Any]:
+    digest = hashlib.sha256(body.token.encode("ascii", errors="ignore")).hexdigest()
+    user = db.reset_password_with_email_token(digest, auth.hash_password(body.password))
+    if not user:
+        raise HTTPException(400, "This reset link is invalid, expired, or no longer authorized.")
+    return {"ok": True, "message": "Password updated. You can now sign in."}
 
 
 def _log_slow_login(started_at: float, lookup_ms: float, password_ms: float) -> None:
@@ -863,6 +1060,8 @@ def _admin_user_row(
         **auth.public_user(u),
         "department_ids": db.user_department_ids(u["id"]),
         "status": u.get("status"),
+        "email": u.get("email") or "",
+        "email_verified": bool(u.get("email_verified", True)),
         "created_at": u.get("created_at"),
         "google_connected": bool(tok.get("connected")),
         "google_email": tok.get("email") or "",
@@ -1008,61 +1207,58 @@ def admin_list_users(
     }
 
 
+@app.get("/api/admin/authorized-emails")
+def admin_list_authorized_emails(request: Request) -> dict[str, Any]:
+    auth.require_super_admin(request)
+    return {"emails": db.list_authorized_emails()}
+
+
+@app.post("/api/admin/authorized-emails")
+def admin_add_authorized_email(
+    request: Request,
+    body: AuthorizedEmailCreate,
+) -> dict[str, Any]:
+    actor = auth.require_super_admin(request)
+    email = _clean_auth_email(body.email)
+    try:
+        return db.add_authorized_email(email, body.status, str(actor["id"]))
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, "That email address is already on the authorization list.") from exc
+
+
+@app.patch("/api/admin/authorized-emails/{email:path}")
+def admin_update_authorized_email(
+    request: Request,
+    email: str,
+    body: AuthorizedEmailPatch,
+) -> dict[str, Any]:
+    auth.require_super_admin(request)
+    normalized = _clean_auth_email(email)
+    updated = db.update_authorized_email(normalized, body.status)
+    if not updated:
+        raise HTTPException(404, "Authorized email not found.")
+    return updated
+
+
+@app.delete("/api/admin/authorized-emails/{email:path}")
+def admin_delete_authorized_email(request: Request, email: str) -> dict[str, bool]:
+    auth.require_super_admin(request)
+    normalized = _clean_auth_email(email)
+    if not db.delete_authorized_email(normalized):
+        raise HTTPException(404, "Authorized email not found.")
+    return {"ok": True}
+
+
 @app.post("/api/admin/users")
 def admin_create_user(
     request: Request,
     body: AdminUserCreate,
 ) -> dict[str, Any]:
-    actor = auth.require_super_admin(request)
-
-    role = body.role or "operator"
-    if role not in db.USER_ROLES:
-        raise HTTPException(400, "Invalid role")
-
-    if db.get_user_by_username(
-        body.username
-    ):
-        raise HTTPException(
-            400,
-            "Username already exists",
-        )
-
-    if len(body.password) < 8:
-        raise HTTPException(
-            400,
-            "Password must be at least 8 characters",
-        )
-
-    user = db.create_user(
-        username=body.username,
-        password_hash=auth.hash_password(
-            body.password
-        ),
-        display_name=(
-            body.display_name
-            or body.username
-        ),
-        role=role,
+    auth.require_super_admin(request)
+    raise HTTPException(
+        410,
+        "Manual account creation is disabled. Authorize the company email and let the employee register.",
     )
-    warning = None
-    try:
-        db.notify_super_admins(
-            "admin",
-            f"User created: {user['username']}",
-            "A workspace user account was created.",
-            str(actor["id"]),
-            target_url="/admin",
-        )
-    except sqlite3.Error:
-        logging.getLogger(__name__).exception(
-            "User created but super-admin notification failed"
-        )
-        warning = "The user was created, but the notification could not be sent."
-
-    return {
-        "user": auth.public_user(user),
-        "warning": warning,
-    }
 
 
 @app.patch("/api/admin/users/{user_id}")
@@ -1774,13 +1970,78 @@ def delete_workspace_event(request: Request, event_id: str) -> dict[str, bool]:
 
 @app.get("/api/brand-manual")
 def brand_manual(request: Request) -> dict[str, Any]:
-    auth.require_user(request)
+    viewer = auth.require_user(request)
     cached = db.get_brand_manual_cache()
+    error = ""
+    checked_at = str((cached or {}).get("checked_at") or "")
+    checked_recently = False
+    if checked_at:
+        try:
+            checked = datetime.fromisoformat(checked_at.replace("Z", "+00:00"))
+            if checked.tzinfo is None:
+                checked = checked.replace(tzinfo=timezone.utc)
+            checked_recently = datetime.now(timezone.utc) - checked < timedelta(minutes=5)
+        except ValueError:
+            checked_recently = False
+    if not checked_recently:
+        from app.integrations.google_drive import (
+            get_google_document_metadata,
+            read_google_document_structured,
+        )
+
+        actor_id = str((cached or {}).get("synced_by") or viewer["id"])
+        try:
+            metadata = get_google_document_metadata(
+                actor_id, BRAND_MANUAL_DOCUMENT_ID
+            )
+            if cached and (
+                cached.get("modified_time") == metadata.get("modified_time")
+                and cached.get("content")
+            ):
+                db.touch_brand_manual_cache_check()
+                cached = db.get_brand_manual_cache()
+            else:
+                document = read_google_document_structured(
+                    actor_id,
+                    BRAND_MANUAL_DOCUMENT_ID,
+                    metadata=metadata,
+                )
+                cached = db.save_brand_manual_cache(
+                    document_id=BRAND_MANUAL_DOCUMENT_ID,
+                    source_url=BRAND_MANUAL_SOURCE_URL,
+                    title=document["title"],
+                    content=json.dumps(document["blocks"], ensure_ascii=False),
+                    synced_by=actor_id,
+                    modified_time=document["modified_time"],
+                )
+        except RuntimeError as exc:
+            error = str(exc)
+            if cached:
+                db.touch_brand_manual_cache_check()
+                cached = db.get_brand_manual_cache()
+    blocks: list[dict[str, Any]] = []
+    cached_content = str((cached or {}).get("content") or "")
+    if cached_content:
+        try:
+            parsed = json.loads(cached_content)
+            if isinstance(parsed, list) and all(isinstance(item, dict) for item in parsed):
+                blocks = parsed
+            else:
+                error = error or "The saved Brand Manual content is not in a readable format."
+        except json.JSONDecodeError:
+            blocks = [
+                {"type": "paragraph", "text": paragraph}
+                for paragraph in cached_content.split("\n\n")
+                if paragraph.strip()
+            ]
     return {
         "title": (cached or {}).get("title") or "Brand Manual",
         "source_url": BRAND_MANUAL_SOURCE_URL,
         "synced_at": (cached or {}).get("synced_at"),
         "synced_by": (cached or {}).get("synced_by"),
+        "modified_time": (cached or {}).get("modified_time") or "",
+        "blocks": blocks,
+        "error": error,
     }
 
 
@@ -1800,23 +2061,34 @@ def brand_manual_link(
 @app.post("/api/brand-manual/sync")
 def sync_brand_manual(request: Request) -> dict[str, Any]:
     actor = auth.require_super_admin(request)
-    from app.integrations.google_drive import read_google_document_tabs
+    from app.integrations.google_drive import (
+        read_google_document_structured,
+        read_google_document_tabs,
+    )
 
     try:
-        document = read_google_document_tabs(
+        tabs_document = read_google_document_tabs(
+            str(actor["id"]), BRAND_MANUAL_DOCUMENT_ID
+        )
+        document = read_google_document_structured(
             str(actor["id"]), BRAND_MANUAL_DOCUMENT_ID
         )
     except RuntimeError as exc:
         raise HTTPException(502, str(exc)) from exc
-    db.save_brand_manual_tabs(document["tabs"])
+    db.save_brand_manual_tabs(tabs_document["tabs"])
     db.save_brand_manual_cache(
         document_id=BRAND_MANUAL_DOCUMENT_ID,
-        source_url=BRAND_MANUAL_SOURCE_URL,
+        source_url=document.get("source_url") or BRAND_MANUAL_SOURCE_URL,
         title=document["title"],
-        content="",
+        content=json.dumps(document["blocks"], ensure_ascii=False),
         synced_by=str(actor["id"]),
+        modified_time=document["modified_time"],
     )
-    return {"title": document["title"], "tabs_synced": len(document["tabs"])}
+    return {
+        "title": document["title"],
+        "tabs_synced": len(tabs_document["tabs"]),
+        "blocks_synced": len(document["blocks"]),
+    }
 
 
 def _validate_international_day_links(
@@ -2117,10 +2389,15 @@ def _clean_checklist(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         raise HTTPException(422, "Checklist is limited to 100 items")
     out = []
     for item in items:
-        text = str(item.get("text") or "").strip()[:300]
+        text = str(item.get("text") or item.get("label") or "").strip()[:300]
         if not text:
             raise HTTPException(422, "Checklist items need text")
-        out.append({"text": text, "done": bool(item.get("done"))})
+        out.append(
+            {
+                "text": text,
+                "done": bool(item.get("done", item.get("checked", False))),
+            }
+        )
     return out
 
 
@@ -2142,9 +2419,14 @@ def _validate_task_fields(fields: dict[str, Any]) -> None:
         raise HTTPException(422, "Invalid status")
     if fields.get("priority") is not None and fields["priority"] not in db.PRIORITIES:
         raise HTTPException(422, "Invalid priority")
-    for key in ("deadline", "next_follow_up"):
+    for key in ("deadline", "next_follow_up", "due_at"):
         if key in fields:
             fields[key] = _clean_deadline(fields[key], key)
+    if fields.get("due_at"):
+        try:
+            fields["due_at"] = db.normalize_task_due_at(fields["due_at"])
+        except ValueError as exc:
+            raise HTTPException(422, "due_at must be a valid ISO date or datetime.") from exc
     if fields.get("checklist") is not None:
         fields["checklist"] = _clean_checklist(fields["checklist"])
     if fields.get("links") is not None:
@@ -2401,6 +2683,8 @@ def create_task(
         [str(actor["id"])] if is_employee_request else body.assignee_ids
     )
     assignee_ids = _check_assignment(body.department_id, requested_assignee_ids)
+    if not fields.get("checklist"):
+        raise HTTPException(422, "Add at least one checklist item.")
     fields["assignee_ids"] = assignee_ids
     description = fields.pop("description", None)
     if description is not None and not fields.get("notes"):
@@ -2725,7 +3009,7 @@ def patch_task(
     fields = {
         k: v
         for k, v in body.model_dump().items()
-        if k in body.model_fields_set and (v is not None or k in ("deadline", "next_follow_up", "department_id"))
+        if k in body.model_fields_set and (v is not None or k in ("deadline", "due_at", "next_follow_up", "department_id"))
     }
     deadline_change_reason = str(fields.pop("deadline_change_reason", "") or "").strip()
     graphics_task = _is_graphics_task({
@@ -2818,6 +3102,15 @@ def patch_task(
         if new_ids is not None:
             fields["assignee_ids"] = _check_assignment(new_dept, new_ids)
         fields.pop("owner", None)
+    if "checklist" in fields and not fields["checklist"]:
+        raise HTTPException(422, "Add at least one checklist item.")
+    if fields.get("status") == "done":
+        checklist = fields.get("checklist", previous.get("checklist", []))
+        if any(not item.get("done", item.get("checked", False)) for item in checklist):
+            raise HTTPException(
+                422,
+                "Complete every checklist item before marking this task completed.",
+            )
     updated = db.update_task(
         task_id,
         actor_user_id=str(actor["id"]),
@@ -3464,12 +3757,27 @@ def edit_task_comment(
 @app.get("/api/announcements")
 def announcements(request: Request) -> list[dict[str, Any]]:
     user = auth.require_user(request)
-    return db.list_announcements(user)
+    items = db.list_announcements(user)
+    for item in items:
+        item["can_manage"] = _can_manage_announcement(user, item)
+    return items
+
+
+@app.post("/api/announcements/{announcement_id}/dismiss")
+def dismiss_announcement(request: Request, announcement_id: str) -> dict[str, bool]:
+    user = auth.require_user(request)
+    visible_ids = {str(item["id"]) for item in db.list_announcements(user)}
+    if announcement_id not in visible_ids:
+        raise HTTPException(404, "Announcement not found")
+    db.dismiss_announcement(announcement_id, str(user["id"]))
+    return {"ok": True}
 
 
 @app.post("/api/announcements")
 def create_announcement(request: Request, body: AnnouncementIn) -> dict[str, Any]:
-    actor = auth.require_super_admin(request)
+    actor = auth.require_user(request)
+    if not auth.is_super_admin(actor) and not db.led_department_ids(str(actor["id"])):
+        raise HTTPException(403, "Announcement publishing is limited to department leads.")
     title = body.title.strip()
     if not title:
         raise HTTPException(422, "Announcement title cannot be empty.")
@@ -3477,7 +3785,7 @@ def create_announcement(request: Request, body: AnnouncementIn) -> dict[str, Any
         raise HTTPException(422, "Select at least one department")
     if body.audience == "users" and not body.user_ids:
         raise HTTPException(422, "Select at least one employee")
-    _validate_announcement_targets(body)
+    _validate_announcement_targets(body, actor)
     return db.create_announcement(
         title=title,
         content=body.content.strip(),
@@ -3493,23 +3801,112 @@ def create_announcement(request: Request, body: AnnouncementIn) -> dict[str, Any
     )
 
 
-def _validate_announcement_targets(body: AnnouncementIn) -> None:
+def _announcement_scope_user_ids(actor: dict[str, Any]) -> set[str]:
+    department_ids = db.led_department_ids(str(actor["id"]))
+    return {
+        str(member["id"])
+        for department_id in department_ids
+        for member in db.list_department_members(department_id)
+        if member.get("status") == "active"
+    }
+
+
+def _validate_announcement_targets(
+    body: AnnouncementIn,
+    actor: dict[str, Any],
+) -> None:
+    is_super_admin = auth.is_super_admin(actor)
+    led_department_ids = set(db.led_department_ids(str(actor["id"])))
+    if not is_super_admin and not led_department_ids:
+        raise HTTPException(403, "Announcement publishing is limited to department leads.")
+    if not is_super_admin and body.audience == "all":
+        raise HTTPException(403, "Department leads cannot publish to all employees.")
     if body.audience == "departments":
-        available = {item["id"] for item in db.list_departments()}
+        available = {
+            item["id"] for item in db.list_departments()
+            if item.get("status") == "active"
+        }
         if not set(body.department_ids).issubset(available):
             raise HTTPException(422, "Select only active departments.")
+        if not is_super_admin and not set(body.department_ids).issubset(led_department_ids):
+            raise HTTPException(403, "You can only target departments you lead.")
     elif body.audience == "users":
         available = {item["id"] for item in db.list_users(include_inactive=False)}
         if not set(body.user_ids).issubset(available):
             raise HTTPException(422, "Select only active employees.")
+        if not is_super_admin and not set(body.user_ids).issubset(
+            _announcement_scope_user_ids(actor)
+        ):
+            raise HTTPException(403, "You can only target active employees in departments you lead.")
+
+
+def _can_manage_announcement(
+    actor: dict[str, Any],
+    announcement: dict[str, Any],
+) -> bool:
+    if auth.is_super_admin(actor):
+        return True
+    led_department_ids = set(db.led_department_ids(str(actor["id"])))
+    if not led_department_ids:
+        return False
+    audience = announcement.get("audience")
+    if audience == "leads":
+        return True
+    if audience == "departments":
+        return bool(announcement.get("department_ids")) and set(
+            announcement.get("department_ids") or []
+        ).issubset(led_department_ids)
+    if audience == "users":
+        user_ids = set(announcement.get("user_ids") or [])
+        return bool(user_ids) and user_ids.issubset(
+            _announcement_scope_user_ids(actor)
+        )
+    return False
+
+
+@app.get("/api/announcements/options")
+def announcement_options(request: Request) -> dict[str, Any]:
+    actor = auth.require_user(request)
+    is_super_admin = auth.is_super_admin(actor)
+    led_department_ids = set(db.led_department_ids(str(actor["id"])))
+    if not is_super_admin and not led_department_ids:
+        raise HTTPException(403, "Announcement publishing is limited to department leads.")
+    departments = [
+        item for item in db.list_departments()
+        if item.get("status") == "active"
+        and (is_super_admin or item["id"] in led_department_ids)
+    ]
+    if is_super_admin:
+        members = db.list_users(include_inactive=False)
+    else:
+        members_by_id = {
+            str(member["id"]): member
+            for department_id in led_department_ids
+            for member in db.list_department_members(department_id)
+            if member.get("status") == "active"
+        }
+        members = list(members_by_id.values())
+    return {
+        "departments": departments,
+        "users": [
+            {
+                "id": str(member["id"]),
+                "username": str(member["username"]),
+                "display_name": str(member.get("display_name") or member["username"]),
+            }
+            for member in members
+        ],
+    }
 
 
 @app.get("/api/announcements/{announcement_id}")
 def get_announcement(request: Request, announcement_id: str) -> dict[str, Any]:
-    auth.require_super_admin(request)
+    actor = auth.require_user(request)
     announcement = db.get_announcement(announcement_id)
     if not announcement:
         raise HTTPException(404, "Announcement not found")
+    if not _can_manage_announcement(actor, announcement):
+        raise HTTPException(403, "You cannot manage this announcement.")
     return announcement
 
 
@@ -3519,7 +3916,7 @@ def update_announcement(
     announcement_id: str,
     body: AnnouncementIn,
 ) -> dict[str, Any]:
-    actor = auth.require_super_admin(request)
+    actor = auth.require_user(request)
     title = body.title.strip()
     if not title:
         raise HTTPException(422, "Announcement title cannot be empty.")
@@ -3527,7 +3924,12 @@ def update_announcement(
         raise HTTPException(422, "Select at least one department")
     if body.audience == "users" and not body.user_ids:
         raise HTTPException(422, "Select at least one employee")
-    _validate_announcement_targets(body)
+    existing = db.get_announcement(announcement_id)
+    if not existing:
+        raise HTTPException(404, "Announcement not found")
+    if not _can_manage_announcement(actor, existing):
+        raise HTTPException(403, "You cannot manage this announcement.")
+    _validate_announcement_targets(body, actor)
     announcement = db.update_announcement(
         announcement_id,
         title=title,
@@ -3549,7 +3951,12 @@ def update_announcement(
 
 @app.delete("/api/announcements/{announcement_id}")
 def delete_announcement(request: Request, announcement_id: str) -> dict[str, bool]:
-    auth.require_super_admin(request)
+    actor = auth.require_user(request)
+    announcement = db.get_announcement(announcement_id)
+    if not announcement:
+        raise HTTPException(404, "Announcement not found")
+    if not _can_manage_announcement(actor, announcement):
+        raise HTTPException(403, "You cannot manage this announcement.")
     if not db.delete_announcement(announcement_id):
         raise HTTPException(404, "Announcement not found")
     return {"ok": True}

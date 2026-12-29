@@ -40,11 +40,13 @@ Gemini via its OpenAI-compatible API. Tools:
 
 **Business:** name, slug, description, `context_md` (per-business memory)
 
-**Task fields:** business, title, category, owner, priority, deadline, status, next_follow_up, waiting_on, notes, source, source_ref
+**Task fields:** business, title, category, owner, priority, deadline, timezone-aware `due_at`, status, next_follow_up, waiting_on, notes, source, source_ref. User-created tasks require at least one non-empty checklist item; checklist labels, checked state, and order are stored in `task_checklist_items`. Completion is blocked while any checklist item is unchecked.
 
 **Statuses:** open, in_progress, waiting_on, delegated, blocked, done, cancelled  
 
 **Priorities:** P0–P3  
+
+The dashboard highlights the highest-priority open task, lists due reminders by priority and then due timestamp, and shows pinned announcements. Date-only task deadlines are interpreted at the end of that day in `Asia/Karachi`; explicit timestamps are normalized to UTC.
 
 **Approvals:** pending → approved/rejected (commercial outreach, pricing, commitment, external email)
 

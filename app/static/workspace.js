@@ -28,8 +28,10 @@
   const state = {
     me: null,
     isSA: false,
+    isDepartmentLead: false,
     canManageTasks: false,
     departmentIds: [],
+    ledDepartmentIds: [],
     departments: [],
     members: [],
     businesses: [],
@@ -107,8 +109,10 @@
   async function onSession(user) {
     state.me = user;
     state.isSA = Boolean(user?.is_super_admin);
+    state.isDepartmentLead = Boolean(user?.is_department_lead);
     state.canManageTasks = Boolean(user?.can_manage_tasks);
     state.departmentIds = user?.department_ids || [];
+    state.ledDepartmentIds = user?.led_department_ids || [];
     $$(".sa-only").forEach((el) => el.classList.toggle("hidden", !state.isSA));
     $$(".admin-only").forEach((el) => el.classList.toggle("hidden", !state.canManageTasks));
     document.body.classList.toggle("not-sa", !state.isSA);
@@ -369,12 +373,18 @@
     const canMove = t.triage_status !== "pending" && (state.canManageTasks
       ? canManageTask(t)
       : (t.assignee_ids || []).includes(state.me?.id));
+    const canCheckChecklist = state.canManageTasks
+      ? canManageTask(t)
+      : (t.assignee_ids || []).includes(state.me?.id);
     return `<article class="ws-card" draggable="${canMove}" tabindex="0" data-id="${esc(t.id)}" data-status="${esc(t.status)}">
       <div class="ws-card-top">${deptChip(t.department_id, t.department_name, t.department_color)}
         <span class="brand-chip"><span class="brand-chip-label">Brand:</span> ${esc(businessName)}</span>
         ${t.priority ? `<span class="priority-pill priority-${esc(t.priority.toLowerCase())}" title="${esc({P0:"Critical",P1:"High",P2:"Medium",P3:"Low"}[t.priority] || t.priority)}">${esc(t.priority)}</span>` : ""}
       </div>
       <h4>${esc(t.title)}</h4>
+      ${t.checklist?.length ? `<ul class="ws-card-checklist">${t.checklist.map((item, index) => `
+        <li><label><input type="checkbox" data-ws-check="${index}" ${item.done || item.checked ? "checked" : ""} ${canCheckChecklist ? "" : "disabled"} />
+          <span>${esc(item.text || item.label)}</span></label></li>`).join("")}</ul>` : ""}
       <div class="ws-card-meta">
         ${avatars}
         <span class="ws-status">${t.triage_status === "pending" ? "Needs lead review" : esc(STATUS_LABEL[t.status] || t.status)}</span>
@@ -406,6 +416,7 @@
           <input name="title" maxlength="300" placeholder="＋ Add a task" aria-label="Add a task to ${col.label}" autocomplete="off" />
           <select name="business_id" aria-label="Brand" required>${state.businesses.map((business) => `<option value="${esc(business.id)}"${business.id === (state.filters.business || state.businesses.find((item) => item.slug === "general")?.id || state.businesses[0]?.id) ? " selected" : ""}>${esc(business.name)}</option>`).join("")}</select>
           <select name="priority" aria-label="Priority"><option value="P0">Critical</option><option value="P1">High</option><option value="P2" selected>Medium</option><option value="P3">Low</option></select>
+          <input name="checklist_item" maxlength="300" placeholder="Required checklist item" aria-label="Required checklist item" required />
           ${quickAddIsGraphics ? `<input name="creatives_required" type="number" min="0" max="10000" value="0" placeholder="Creatives required" aria-label="Number of creatives required" />` : ""}
           <input name="approver_name" maxlength="160" placeholder="Approver (optional)" aria-label="External approver" />
         </form>` : ""}
@@ -415,6 +426,12 @@
       e.preventDefault();
       const title = form.title.value.trim();
       if (!title) return;
+      const checklistItem = form.elements.checklist_item.value.trim();
+      if (!checklistItem) {
+        toast("Add a non-empty checklist item before creating this task.");
+        form.elements.checklist_item.focus();
+        return;
+      }
       form.title.disabled = true;
       try {
         await api("/api/tasks", json("POST", {
@@ -423,6 +440,7 @@
           department_id: state.route.departmentId,
           business_id: form.elements.business_id.value,
           priority: form.elements.priority.value,
+          checklist: [{ text: checklistItem, done: false }],
           creatives_required: Number(form.elements.creatives_required?.value || 0),
           approver_name: form.elements.approver_name.value.trim(),
         }));
@@ -438,6 +456,32 @@
       card.addEventListener("click", () => openTask(card.dataset.id));
       card.addEventListener("keydown", (e) => { if (e.key === "Enter") openTask(card.dataset.id); });
       card.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/plain", card.dataset.id));
+    });
+    board.querySelectorAll(".ws-card-checklist").forEach((list) => {
+      list.addEventListener("click", (event) => event.stopPropagation());
+      list.addEventListener("keydown", (event) => event.stopPropagation());
+      list.querySelectorAll("[data-ws-check]").forEach((checkbox) => {
+        checkbox.addEventListener("change", async () => {
+          const card = checkbox.closest(".ws-card");
+          const task = state.tasks.find((item) => item.id === card?.dataset.id);
+          if (!task) return;
+          const checklist = (task.checklist || []).map((item, index) => ({
+            text: item.text || item.label,
+            done: index === Number(checkbox.dataset.wsCheck)
+              ? checkbox.checked
+              : Boolean(item.done || item.checked),
+          }));
+          checkbox.disabled = true;
+          try {
+            await api(`/api/tasks/${encodeURIComponent(task.id)}`, json("PATCH", { checklist }));
+            await renderWorkspace();
+          } catch (error) {
+            checkbox.checked = !checkbox.checked;
+            checkbox.disabled = false;
+            toast(`Could not update checklist: ${error.message}`);
+          }
+        });
+      });
     });
     board.querySelectorAll(".ws-col").forEach((col) => {
       col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("drag-over"); });
@@ -596,7 +640,7 @@
 
           <div class="drawer-section">
             <h4>Checklist</h4>
-            <ul class="checklist">${draft.checklist.map((c, i) => `<li><label><input type="checkbox" data-check="${i}" ${c.done ? "checked" : ""} ${canStatus ? "" : "disabled"} /> <span>${esc(c.text)}</span></label>${canEdit ? `<button type="button" class="ghost mini" data-del-check="${i}" aria-label="Remove item">×</button>` : ""}</li>`).join("") || `<li class="muted">No items</li>`}</ul>
+            <ul class="checklist">${draft.checklist.map((c, i) => `<li><label><input type="checkbox" data-check="${i}" ${c.done || c.checked ? "checked" : ""} ${canStatus ? "" : "disabled"} /> <span>${esc(c.text || c.label)}</span></label>${canEdit ? `<button type="button" class="ghost mini" data-del-check="${i}" aria-label="Remove item" ${draft.checklist.length < 2 ? "disabled" : ""}>×</button>` : ""}</li>`).join("") || `<li class="muted">No items</li>`}</ul>
             ${canEdit ? `<div class="inline-add"><input id="check-new" placeholder="Add checklist item" maxlength="300" /><button type="button" class="ghost" id="check-add">Add</button></div>` : ""}
           </div>
 
@@ -844,6 +888,10 @@
         if (task) return;
         const errorEl = $("#drawer-error");
         errorEl.textContent = "";
+        if (!draft.checklist.length || draft.checklist.some((item) => !String(item.text || item.label || "").trim())) {
+          errorEl.textContent = "Add at least one non-empty checklist item before creating this task.";
+          return;
+        }
         const body = collect();
         try {
           const fd = new FormData(form);
@@ -1007,34 +1055,38 @@
     if (!root) return;
     const items = await api("/api/announcements");
     updateAnnouncementsBadge(items);
-    const canPublish = state.isSA;
+    const canPublish = state.isSA || state.isDepartmentLead;
+    const visibleItems = items.filter((item) => !item.dismissed_at || item.can_manage);
     root.innerHTML = `
       <div class="ws-head"><div><span class="eyebrow">Company news</span><h2>Announcements</h2></div>
         ${canPublish ? `<button type="button" class="primary-action" id="announcement-create">+ New announcement</button>` : ""}
       </div>
-      ${items.length ? items.map((item) => `
+      ${visibleItems.length ? visibleItems.map((item) => `
         <article class="announcement-card${item.pinned ? " pinned" : ""}" data-announcement-id="${esc(item.id)}">
           ${item.pinned ? '<span class="priority-pill">Pinned</span>' : ""}
           <h3>${esc(item.title)}</h3>
           <p>${esc(item.content || "No description")}</p>
           <div class="announcement-meta">
-            <span>${esc(item.importance)} · ${esc(formatTimestamp(item.publish_at))}${item.expires_at ? ` · Expires ${esc(formatTimestamp(item.expires_at))}` : ""}</span>
+            <span>By ${esc(item.author_name || "Unknown")} · ${esc(formatTimestamp(item.created_at))} · ${esc(item.importance)}${item.expires_at ? ` · Expires ${esc(formatTimestamp(item.expires_at))}` : ""}</span>
             ${item.attachment_url ? `<a href="${esc(item.attachment_url)}" target="_blank" rel="noopener noreferrer">Attachment</a>` : ""}
           </div>
-          ${canPublish && item.recipient_stats ? `<div class="announcement-stats">Targeted ${item.recipient_stats.targeted} · Read ${item.recipient_stats.read} · Unread ${item.recipient_stats.unread}</div>` : ""}
-          ${canPublish ? `<div class="drawer-actions"><button type="button" class="ghost" data-announcement-edit="${esc(item.id)}">Edit</button><button type="button" class="ghost" data-announcement-delete="${esc(item.id)}">Delete</button></div>` : ""}
-          ${!canPublish ? `<button type="button" class="ghost" data-announcement-read="${esc(item.id)}"${item.acknowledged_at ? " disabled" : ""}>${item.acknowledged_at ? "Acknowledged" : "Mark as read"}</button>` : ""}
+          ${item.can_manage && item.recipient_stats ? `<div class="announcement-stats">Targeted ${item.recipient_stats.targeted} · Read ${item.recipient_stats.read} · Unread ${item.recipient_stats.unread}</div>` : ""}
+          ${item.can_manage ? `<div class="drawer-actions"><button type="button" class="ghost" data-announcement-edit="${esc(item.id)}">Edit</button><button type="button" class="ghost" data-announcement-delete="${esc(item.id)}">Delete</button></div>` : ""}
+          ${item.dismissed_at ? '<p class="muted">Dismissed for you</p>' : `<button type="button" class="ghost" data-announcement-dismiss="${esc(item.id)}">Dismiss</button>`}
+          ${!item.can_manage ? `<button type="button" class="ghost" data-announcement-read="${esc(item.id)}"${item.acknowledged_at ? " disabled" : ""}>${item.acknowledged_at ? "Acknowledged" : "Mark as read"}</button>` : ""}
         </article>`).join("") : '<p class="muted">No announcements.</p>'}`;
     root.querySelectorAll("[data-announcement-read]").forEach((button) => button.addEventListener("click", async () => {
       await api(`/api/announcements/${encodeURIComponent(button.dataset.announcementRead)}/read`, json("POST"));
       await renderAnnouncements();
       refreshNotifications();
     }));
-    $("#announcement-create")?.addEventListener("click", () => openAnnouncementForm(root));
+    $("#announcement-create")?.addEventListener("click", () => {
+      openAnnouncementForm(root).catch((error) => toast(error.message));
+    });
     root.querySelectorAll("[data-announcement-edit]").forEach((button) => button.addEventListener("click", async () => {
       try {
         const item = await api(`/api/announcements/${encodeURIComponent(button.dataset.announcementEdit)}`);
-        openAnnouncementForm(root, item);
+        await openAnnouncementForm(root, item);
       } catch (error) { toast(error.message); }
     }));
     root.querySelectorAll("[data-announcement-delete]").forEach((button) => button.addEventListener("click", async () => {
@@ -1051,6 +1103,16 @@
         toast(error.message);
       }
     }));
+    root.querySelectorAll("[data-announcement-dismiss]").forEach((button) => button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/announcements/${encodeURIComponent(button.dataset.announcementDismiss)}/dismiss`, { method: "POST" });
+        await renderAnnouncements();
+      } catch (error) {
+        button.disabled = false;
+        toast(`Could not dismiss announcement: ${error.message}`);
+      }
+    }));
   }
 
   async function openAnnouncement(announcementId) {
@@ -1065,12 +1127,13 @@
     window.setTimeout(() => card.classList.remove("notification-focus"), 2500);
   }
 
-  function openAnnouncementForm(root, item = null) {
+  async function openAnnouncementForm(root, item = null) {
     $("#announcement-form")?.remove();
     const departmentIds = new Set(item?.department_ids || []);
     const userIds = new Set(item?.user_ids || []);
-    const departmentOptions = state.departments.map((d) => `<label class="announcement-audience-option"><input type="checkbox" name="department_ids" value="${esc(d.id)}"${departmentIds.has(d.id) ? " checked" : ""}><span>${esc(d.name)}</span></label>`).join("");
-    const userOptions = state.members.map((user) => `<label class="announcement-audience-option"><input type="checkbox" name="user_ids" value="${esc(user.id)}"${userIds.has(user.id) ? " checked" : ""}><span>${esc(user.display_name || user.username)}</span></label>`).join("");
+    const options = await api("/api/announcements/options");
+    const departmentOptions = options.departments.map((d) => `<label class="announcement-audience-option"><input type="checkbox" name="department_ids" value="${esc(d.id)}"${departmentIds.has(d.id) ? " checked" : ""}><span>${esc(d.name)}</span></label>`).join("");
+    const userOptions = options.users.map((user) => `<label class="announcement-audience-option"><input type="checkbox" name="user_ids" value="${esc(user.id)}"${userIds.has(user.id) ? " checked" : ""}><span>${esc(user.display_name || user.username)}</span></label>`).join("");
     const dateInput = (value) => {
       if (!value) return "";
       const date = new Date(value);
@@ -1083,7 +1146,12 @@
         <label>Title<input name="title" required maxlength="160" value="${esc(item?.title || "")}"></label>
         <label>Description<textarea name="content" rows="5" maxlength="20000">${esc(item?.content || "")}</textarea></label>
         <label>Priority<select name="importance"><option value="normal"${item?.importance === "normal" || !item ? " selected" : ""}>Normal</option><option value="important"${item?.importance === "important" ? " selected" : ""}>Important</option><option value="critical"${item?.importance === "critical" ? " selected" : ""}>Critical</option></select></label>
-        <label>Audience<select name="audience" id="announcement-audience"><option value="all"${item?.audience === "all" || !item ? " selected" : ""}>All employees</option><option value="departments"${item?.audience === "departments" ? " selected" : ""}>Selected departments</option><option value="users"${item?.audience === "users" ? " selected" : ""}>Selected employees</option></select></label>
+        <label>Audience<select name="audience" id="announcement-audience">
+          ${state.isSA ? `<option value="all"${item?.audience === "all" || !item ? " selected" : ""}>Employees</option>` : ""}
+          <option value="leads"${item?.audience === "leads" ? " selected" : ""}>All Leads</option>
+          <option value="departments"${item?.audience === "departments" ? " selected" : ""}>Specific Department</option>
+          <option value="users"${item?.audience === "users" ? " selected" : ""}>Selected users</option>
+        </select></label>
         <fieldset id="announcement-departments" class="announcement-audience-picker"><legend>Departments</legend><div class="announcement-audience-options">${departmentOptions || '<p class="muted">No departments available.</p>'}</div></fieldset>
         <fieldset id="announcement-users" class="announcement-audience-picker"><legend>Employees</legend><div class="announcement-audience-options">${userOptions || '<p class="muted">No active employees available.</p>'}</div></fieldset>
         <label>Publish date <input name="publish_at" type="datetime-local" value="${esc(dateInput(item?.publish_at))}"></label>
@@ -1111,8 +1179,12 @@
       submit.textContent = item ? "Saving…" : "Publishing…";
       const fd = new FormData(form);
       const audience = fd.get("audience");
-      const department_ids = [...form.querySelectorAll('[name="department_ids"]:checked')].map((input) => input.value);
-      const user_ids = [...form.querySelectorAll('[name="user_ids"]:checked')].map((input) => input.value);
+      const department_ids = audience === "departments"
+        ? [...form.querySelectorAll('[name="department_ids"]:checked')].map((input) => input.value)
+        : [];
+      const user_ids = audience === "users"
+        ? [...form.querySelectorAll('[name="user_ids"]:checked')].map((input) => input.value)
+        : [];
       const localDateToIso = (value) => value ? new Date(value).toISOString() : null;
       try {
         await api(item ? `/api/announcements/${encodeURIComponent(item.id)}` : "/api/announcements", json(item ? "PUT" : "POST", {
@@ -1145,29 +1217,74 @@
     const status = $("#brand-manual-sync-status");
     const sync = $("#brand-manual-sync");
     if (!content || !status) return;
+    const renderBlocks = (blocks) => {
+      let output = "";
+      let activeList = "";
+      let activeListKey = "";
+      const closeList = () => {
+        if (activeList) output += `</${activeList}>`;
+        activeList = "";
+        activeListKey = "";
+      };
+      for (const block of blocks) {
+        const value = String(block.text || "");
+        if (block.type === "list_item") {
+          const nextList = block.ordered ? "ol" : "ul";
+          const nextListKey = `${block.list_id || ""}:${nextList}`;
+          if (activeListKey !== nextListKey) {
+            closeList();
+            activeList = nextList;
+            activeListKey = nextListKey;
+            output += `<${activeList}>`;
+          }
+          const level = Math.min(8, Math.max(0, Number(block.level) || 0));
+          output += `<li style="margin-left:${level * 1.25}rem">${esc(value)}</li>`;
+          continue;
+        }
+        closeList();
+        if (block.type === "heading") {
+          const level = Math.min(6, Math.max(1, Number(block.level) || 2));
+          output += `<h${level}>${esc(value)}</h${level}>`;
+        } else if (block.type === "table" && Array.isArray(block.rows)) {
+          output += `<div class="brand-manual-table-wrap"><table><tbody>${block.rows.map((row) => `
+            <tr>${(Array.isArray(row) ? row : []).map((cell) => `<td>${esc(cell || "")}</td>`).join("")}</tr>
+          `).join("")}</tbody></table></div>`;
+        } else {
+          output += `<p>${esc(value)}</p>`;
+        }
+      }
+      closeList();
+      return output;
+    };
     try {
       const manual = await api("/api/brand-manual");
       $("#brand-manual-title").textContent = manual.title || "Brand Manual";
-      status.textContent = manual.synced_at
-        ? `Brand tab links refreshed ${formatTimestamp(manual.synced_at)}. Document content stays in Google Docs.`
-        : "Open the live Google Doc below. A super admin can refresh per-brand tab links.";
-      $("#brand-manual-open").href = manual.source_url;
+      const blocks = Array.isArray(manual.blocks) ? manual.blocks : [];
+      content.innerHTML = blocks.length
+        ? renderBlocks(blocks)
+        : `<p class="brand-manual-error" role="alert">${esc(manual.error || "The Brand Manual source contains no readable content.")}</p>`;
+      status.textContent = manual.error
+        ? `Could not verify the current source: ${manual.error}${manual.synced_at ? ` Showing the last synced copy from ${formatTimestamp(manual.synced_at)}.` : ""}`
+        : manual.synced_at
+          ? `Content synced ${formatTimestamp(manual.synced_at)} · source checked automatically every five minutes.`
+          : "Source content checked automatically every five minutes.";
       sync?.addEventListener("click", async () => {
         sync.disabled = true;
-        status.textContent = "Refreshing brand tab links from Google Docs…";
+        status.textContent = "Syncing the full Brand Manual from its source…";
         try {
           const result = await api("/api/brand-manual/sync", json("POST", {}));
-          toast(`Brand tabs refreshed · ${result.tabs_synced} tabs found.`);
+          toast(`Brand Manual synced · ${result.blocks_synced} content blocks, ${result.tabs_synced} brand tabs.`);
           await renderBrandManual();
         } catch (error) {
-          status.textContent = `Could not refresh brand tabs: ${error.message}`;
-          toast(`Could not refresh brand tabs: ${error.message}`);
+          status.textContent = `Could not sync the Brand Manual: ${error.message}`;
+          toast(`Could not sync the Brand Manual: ${error.message}`);
         } finally {
           sync.disabled = false;
         }
       }, { once: true });
     } catch (error) {
-      status.textContent = `Could not load the Brand Manual link: ${error.message}`;
+      content.innerHTML = `<p class="brand-manual-error" role="alert">Could not load the Brand Manual source: ${esc(error.message)}</p>`;
+      status.textContent = `Could not load the Brand Manual source: ${error.message}`;
     }
   }
 
@@ -1495,6 +1612,7 @@
       const requestText = [
         row.planning_date_request,
         row.planning_request_status,
+        row.graphics_date_request,
         row.graphics_request_status,
         row.social_scheduling_issue,
       ].some((value) => String(value || "").trim());
@@ -1502,7 +1620,8 @@
         search,
         status: String(row.status || ""),
         urgent: urgentBrands.has(row.brand_name),
-        sale: Boolean(String(row.sale_status || "").trim()),
+        sale: [row.sale_status, row.sale_new_collection, row.new_year_sale]
+          .some((value) => String(value || "").trim()),
         request: requestText,
         writing: /writ|planning/i.test(row.status || ""),
         designing: /design|graphic/i.test(row.status || ""),
@@ -1510,34 +1629,68 @@
     };
     const planningRequests = brandRows.filter((row) => rowMeta(row).request).length;
     const phaseCount = (pattern) => brandRows.filter((row) => pattern.test(row.status || "")).length;
-    const due = (iso, fallback) => formatPlanDate(iso, fallback);
-    const field = (label, value) => `
-      <div class="master-plan-detail">
-        <span>${esc(label)}</span><strong>${displayValue(value)}</strong>
-      </div>`;
-    const dueField = (label, fieldName, iso, fallback) => `
-      <div class="master-plan-detail">
-        <span>${esc(label)}${iso || fallback ? '<small class="due-lock">🔒 Locked</small>' : ""}</span>
-        <strong>${due(iso, fallback)}</strong>
-      </div>`;
-    const brandCards = brandRows.map((row) => {
+    const planDateState = (iso) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(iso || ""))) return "";
+      const target = new Date(`${iso}T00:00:00`);
+      if (Number.isNaN(target.getTime())) return "";
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const days = Math.round((target - today) / 86400000);
+      if (days < 0) return `${Math.abs(days)} ${Math.abs(days) === 1 ? "day" : "days"} overdue`;
+      if (days === 0) return "Due today";
+      if (days === 1) return "Due tomorrow";
+      return "On track";
+    };
+    const planDateCell = (iso, fallback) => {
+      const stateLabel = planDateState(iso);
+      const stateClass = stateLabel.toLocaleLowerCase().includes("overdue")
+        ? "is-overdue"
+        : stateLabel.startsWith("Due") ? "is-due" : "is-on-track";
+      return `<span>${formatPlanDate(iso, fallback)}</span>${stateLabel ? `<small class="master-plan-date-state ${stateClass}">${esc(stateLabel)}</small>` : ""}`;
+    };
+    const valueCell = (value) => value
+      ? `<span class="master-plan-cell-value">${esc(value)}</span>`
+      : "—";
+    const multiValueCell = (fields) => {
+      const values = fields.filter(([, value]) => String(value || "").trim());
+      return values.length
+        ? `<div class="master-plan-cell-list">${values.map(([label, value]) => `<span><small>${esc(label)}</small>${esc(value)}</span>`).join("")}</div>`
+        : "—";
+    };
+    const tableRows = brandRows.map((row) => {
       const meta = rowMeta(row);
-      const deadlineFields = [
-        ["Planning due", row.planning_due_date_iso, row.planning_due_date],
-        ["Graphics due", row.graphics_due_date_iso, row.graphics_due_date],
-        ["Social scheduling", row.social_scheduling_due_date_iso, row.social_scheduling_due_date],
-      ];
-      const activeDeadlines = deadlineFields.filter(([, iso, fallback]) => iso || fallback);
-      const urgency = (data.urgent_rows || []).find((item) => item.brand_name === row.brand_name);
       const planDates = [
         row.planning_due_date_iso,
         row.graphics_due_date_iso,
         row.social_scheduling_due_date_iso,
+        row.social_media_scheduling_iso,
         row.planning_till_date_iso,
         row.graphics_till_date_iso,
       ].filter((value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")));
+      const saleFields = [
+        ["12.12 Sale Status", row.sale_status],
+        ["Sale | New Collection", row.sale_new_collection],
+        ["New Year Sale", row.new_year_sale],
+        ["Pre-hype", row.pre_hype],
+        ["Creatives included in sale and launch plan", row.creatives_included_in_sale_and_launch_plan],
+      ];
+      const storyFields = [
+        ["Extra Stories Required", row.extra_stories_required],
+        ["Sale Stories", row.sale_stories],
+        ["Sale Grid", row.sale_grid],
+        ["Sale Banner", row.sale_banner],
+        ["25 dec Stories", row.dec_25_stories],
+        ["New Year Stories", row.new_year_stories],
+        ["Christmas Stories", row.christmas_stories],
+      ];
+      const departments = [
+        row.planning_due_date_iso || row.planning_date_request || row.planning_request_status ? "planning" : "",
+        row.graphics_due_date_iso || row.graphics_date_request || row.graphics_request_status ? "graphics" : "",
+        row.social_scheduling_due_date_iso || row.social_media_scheduling_iso || row.social_scheduling_issue ? "social" : "",
+      ].filter(Boolean);
+      const dateSort = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")) ? value : "";
       return `
-        <article class="master-plan-brand-card"
+        <tr
           data-plan-search="${esc(meta.search)}"
           data-plan-dates="${esc(planDates.join("|"))}"
           data-plan-status="${esc(meta.status)}"
@@ -1546,48 +1699,54 @@
           data-plan-request="${meta.request ? "yes" : "no"}"
           data-plan-writing="${meta.writing ? "yes" : "no"}"
           data-plan-designing="${meta.designing ? "yes" : "no"}"
-          data-plan-event-ids="${esc((eventIdsByBrandKey[normPlanName(row.brand_name)] || []).join("|"))}">
-          <header class="master-plan-brand-card-head">
-            <div class="master-plan-brand-title">
-              <h3>${displayValue(row.brand_name)}</h3>
-              <div class="master-plan-badges">
-                ${row.status ? `<span class="master-plan-status">${esc(row.status)}</span>` : `<span class="master-plan-status is-empty">No status</span>`}
-                ${row.sale_status ? `<span class="master-plan-sale">${esc(row.sale_status)}</span>` : ""}
-                ${row.manual_entry ? `<span class="master-plan-source-tag">Dashboard entry</span>` : ""}
-                ${(row.event_names || []).map((name) => `<span class="master-plan-event-tag">${esc(name)}</span>`).join("")}
-              </div>
-            </div>
+          data-plan-event-ids="${esc((eventIdsByBrandKey[normPlanName(row.brand_name)] || []).join("|"))}"
+          data-plan-reviewer="${esc(row.graphics_checked_by || "")}"
+          data-plan-department="${esc(departments.join("|"))}"
+          data-sort-brand="${esc(row.brand_name || "")}"
+          data-sort-checked="${esc(row.graphics_checked_by || "")}"
+          data-sort-status="${esc(row.status || "")}"
+          data-sort-planning-due="${esc(dateSort(row.planning_due_date_iso))}"
+          data-sort-graphics-due="${esc(dateSort(row.graphics_due_date_iso))}"
+          data-sort-graphics-progress="${esc(dateSort(row.graphics_till_date_iso))}"
+          data-sort-smm-date="${esc(dateSort(row.social_media_scheduling_iso))}"
+          data-sort-sale="${esc(row.sale_new_collection || row.new_year_sale || "")}"
+          data-sort-upcoming="${esc(row.upcoming_events || "")}"
+          data-sort-stories="${esc(row.extra_stories_required || "")}"
+          data-sort-newsletters="${esc(row.newsletters || "")}"
+          data-sort-pending="${esc(row.social_scheduling_issue || "")}"
+          data-sort-updated="${esc(row.last_updated_at || "")}">
+          <td><strong>${displayValue(row.brand_name)}</strong>${row.manual_entry ? '<small class="master-plan-source-tag">Dashboard entry</small>' : ""}</td>
+          <td>${valueCell(row.graphics_checked_by)}</td>
+          <td>${row.status ? `<span class="master-plan-status">${esc(row.status)}</span>` : "—"}${multiValueCell([
+            ["Planning Date Request", row.planning_date_request],
+            ["Planning Request Status", row.planning_request_status],
+          ])}</td>
+          <td><div class="master-plan-cell-list">
+            ${planDateCell(row.planning_due_date_iso, row.planning_due_date)}
+            <span><small>Planning till</small>${formatPlanDate(row.planning_till_date_iso, row.planning_till_date)}</span>
+          </div></td>
+          <td>${planDateCell(row.graphics_due_date_iso, row.graphics_due_date)}</td>
+          <td>${multiValueCell([
+            ["Till", row.graphics_till_date_iso || row.graphics_till_date],
+            ["Graphics Date Request", row.graphics_date_request],
+            ["Progress", row.graphics_request_status],
+          ])}</td>
+          <td>${multiValueCell([
+            ["Scheduled", row.social_media_scheduling_iso || row.social_media_scheduling],
+            ["Due", row.social_scheduling_due_date_iso || row.social_scheduling_due_date],
+          ])}</td>
+          <td>${multiValueCell(saleFields)}</td>
+          <td>${valueCell(row.upcoming_events)}</td>
+          <td>${multiValueCell(storyFields)}</td>
+          <td>${valueCell(row.newsletters)}</td>
+          <td>${valueCell(row.social_scheduling_issue)}</td>
+          <td><time datetime="${esc(row.last_updated_at || "")}">${esc(row.last_updated_at ? formatTimestamp(row.last_updated_at) : "—")}</time></td>
+          <td class="master-plan-actions-cell">
             ${canEditPlan ? `<button type="button" class="master-plan-edit" data-plan-edit="${esc(JSON.stringify(row))}">Edit</button>` : ""}
-          </header>
-          ${urgency ? `<button type="button" class="master-plan-card-alert" data-plan-alert="${esc(row.brand_name)}">
-            <strong>Needs attention</strong>
-            <span>${urgency.deadlines.map((deadline) => `${esc(deadline.phase)} · ${formatPlanDate(deadline.date, deadline.date)}`).join(" / ")}</span>
-          </button>` : ""}
-          <div class="master-plan-card-highlights">
-            ${dueField("Planning due", "planning_due_date_iso", row.planning_due_date_iso, row.planning_due_date)}
-            ${dueField("Graphics due", "graphics_due_date_iso", row.graphics_due_date_iso, row.graphics_due_date)}
-            ${field("Sale status", row.sale_status)}
-          </div>
-          ${row.planning_date_request || row.planning_request_status ? `
-            <section class="master-plan-request-box">
-              <div class="master-plan-section-label">Planning request</div>
-              <p>${displayValue(row.planning_date_request)}</p>
-              ${row.planning_request_status ? `<span class="master-plan-request-status">${esc(row.planning_request_status)}</span>` : ""}
-            </section>` : ""}
-          <details class="master-plan-card-more">
-            <summary>More details</summary>
-            <div class="master-plan-details-grid">
-              ${field("Graphics checked by", row.graphics_checked_by)}
-              ${dueField("Planning till", "planning_till_date_iso", row.planning_till_date_iso, row.planning_till_date)}
-              ${dueField("Graphics till", "graphics_till_date_iso", row.graphics_till_date_iso, row.graphics_till_date)}
-              ${field("Graphics request status", row.graphics_request_status)}
-              ${dueField("Social scheduling due", "social_scheduling_due_date_iso", row.social_scheduling_due_date_iso, row.social_scheduling_due_date)}
-              ${field("Scheduling notes", row.social_scheduling_issue)}
-            </div>
-          </details>
-          <button type="button" class="ghost mini" data-plan-history="${esc(row.brand_name)}">Due-date history</button>
-          <div class="master-plan-history hidden" data-plan-history-content="${esc(row.brand_name)}" aria-live="polite"></div>
-        </article>`;
+            <button type="button" class="ghost mini" data-plan-history="${esc(row.brand_name)}">History</button>
+            <div class="master-plan-history hidden" data-plan-history-content="${esc(row.brand_name)}" aria-live="polite"></div>
+          </td>
+        </tr>`;
     }).join("");
 
     const editorFields = [
@@ -1741,16 +1900,42 @@
             <label>Status
               <select name="status"><option value="">All statuses</option><option value="__empty">No status</option>${statusValues.map((value) => `<option value="${esc(value)}">${esc(value)}</option>`).join("")}</select>
             </label>
+            <label>Department
+              <select name="department"><option value="">All departments</option><option value="planning">Planning</option><option value="graphics">Graphics</option><option value="social">Social Media</option></select>
+            </label>
+            <label>Checked by
+              <select name="reviewer"><option value="">All reviewers</option>${[...new Set(brandRows.map((row) => row.graphics_checked_by).filter(Boolean))].sort((a, b) => a.localeCompare(b)).map((value) => `<option value="${esc(value)}">${esc(value)}</option>`).join("")}</select>
+            </label>
             <label>Deadline from <input type="date" name="due_from" /></label>
             <label>Deadline to <input type="date" name="due_to" /></label>
             <label>Search brands and requests
               <input type="search" name="query" placeholder="Brand, reviewer, request, or status…" />
             </label>
           </form>
-          <div class="master-plan-results"><strong id="master-plan-result-count">${brandRows.length} brands</strong><span>Choose a card to view all details. Updates are saved here.</span></div>
+          <div class="master-plan-results"><strong id="master-plan-result-count">${brandRows.length} brands</strong><span>Click a column heading to sort. Dates and statuses follow the source sheet.</span></div>
         </div>
         ${brandRows.length
-          ? `<div id="master-plan-brand-grid" class="master-plan-brand-grid">${brandCards}</div>
+          ? `<div id="master-plan-table-wrap" class="master-plan-table-wrap">
+               <table class="master-plan-table">
+                 <thead><tr>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="brand">Brand Name</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="checked">Checked By</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="status">Plan Status</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="planning-due">Planning Due Date</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="graphics-due">Graphics Due Date</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="graphics-progress">Graphics Progress</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="smm-date">SMM Scheduling Date</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="sale">Sale &amp; Launch Status</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="upcoming">Upcoming Events</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="stories">Stories</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="newsletters">Newsletter Tracking</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="pending">Pending Actions</button></th>
+                   <th scope="col"><button type="button" class="master-plan-sort" data-plan-sort="updated">Last Updated</button></th>
+                   <th scope="col">Actions</th>
+                 </tr></thead>
+                 <tbody id="master-plan-table-body">${tableRows}</tbody>
+               </table>
+             </div>
              <p id="master-plan-empty" class="master-plan-no-results hidden">No brands match these filters.</p>`
           : `<section class="master-plan-empty">
                <div class="master-plan-empty-icon" aria-hidden="true">＋</div>
@@ -1763,36 +1948,80 @@
 
     let activeFilter = "all";
     const filterButtons = [...root.querySelectorAll("[data-plan-filter]")];
-    const cards = [...root.querySelectorAll(".master-plan-brand-card")];
+    const planRows = [...root.querySelectorAll("#master-plan-table-body tr")];
+    const planTableBody = $("#master-plan-table-body");
     const filterForm = $("#master-plan-filters");
+    const sortKeys = {
+      brand: "sortBrand",
+      checked: "sortChecked",
+      status: "sortStatus",
+      "planning-due": "sortPlanningDue",
+      "graphics-due": "sortGraphicsDue",
+      "graphics-progress": "sortGraphicsProgress",
+      "smm-date": "sortSmmDate",
+      sale: "sortSale",
+      upcoming: "sortUpcoming",
+      stories: "sortStories",
+      newsletters: "sortNewsletters",
+      pending: "sortPending",
+      updated: "sortUpdated",
+    };
+    let activeSort = "brand";
+    let sortDirection = 1;
+    const sortPlanRows = () => {
+      const property = sortKeys[activeSort];
+      if (!planTableBody || !property) return;
+      planRows.sort((left, right) => {
+        const a = left.dataset[property] || "";
+        const b = right.dataset[property] || "";
+        if (!a && b) return 1;
+        if (a && !b) return -1;
+        return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }) * sortDirection;
+      });
+      planTableBody.replaceChildren(...planRows);
+      root.querySelectorAll("[data-plan-sort]").forEach((button) => {
+        const active = button.dataset.planSort === activeSort;
+        button.parentElement.setAttribute(
+          "aria-sort",
+          active ? (sortDirection === 1 ? "ascending" : "descending") : "none",
+        );
+        button.setAttribute("aria-label", `${button.textContent.trim()}, sort ${active && sortDirection === 1 ? "descending" : "ascending"}`);
+      });
+    };
     const applyFilters = () => {
       const status = filterForm?.elements.status.value || "";
+      const department = filterForm?.elements.department.value || "";
+      const reviewer = filterForm?.elements.reviewer.value || "";
       const dueFrom = filterForm?.elements.due_from.value || "";
       const dueTo = filterForm?.elements.due_to.value || "";
       const query = (filterForm?.elements.query.value || "").trim().toLocaleLowerCase();
       const selectedEvent = filterForm?.elements.event_id?.value || "";
       let visible = 0;
-      cards.forEach((card) => {
+      planRows.forEach((row) => {
         const matchesEvent = !selectedEvent
-          || (card.dataset.planEventIds || "").split("|").includes(selectedEvent);
+          || (row.dataset.planEventIds || "").split("|").includes(selectedEvent);
         const matchesFilter = activeFilter === "all"
-          || (activeFilter === "urgent" && card.dataset.planUrgent === "yes")
-          || (activeFilter === "sale" && card.dataset.planSale === "yes")
-          || (activeFilter === "request" && card.dataset.planRequest === "yes")
-          || (activeFilter === "writing" && card.dataset.planWriting === "yes")
-          || (activeFilter === "designing" && card.dataset.planDesigning === "yes");
+          || (activeFilter === "urgent" && row.dataset.planUrgent === "yes")
+          || (activeFilter === "sale" && row.dataset.planSale === "yes")
+          || (activeFilter === "request" && row.dataset.planRequest === "yes")
+          || (activeFilter === "writing" && row.dataset.planWriting === "yes")
+          || (activeFilter === "designing" && row.dataset.planDesigning === "yes");
         const matchesStatus = !status
-          || (status === "__empty" && !card.dataset.planStatus)
-          || card.dataset.planStatus === status;
-        const dates = card.dataset.planDates.split("|").filter(Boolean);
+          || (status === "__empty" && !row.dataset.planStatus)
+          || row.dataset.planStatus === status;
+        const dates = row.dataset.planDates.split("|").filter(Boolean);
         const matchesDate = (!dueFrom && !dueTo)
           || dates.some((value) => (!dueFrom || value >= dueFrom) && (!dueTo || value <= dueTo));
+        const matchesDepartment = !department
+          || (row.dataset.planDepartment || "").split("|").includes(department);
+        const matchesReviewer = !reviewer || row.dataset.planReviewer === reviewer;
         const matches = matchesFilter && matchesStatus && matchesEvent
-          && matchesDate
-          && (!query || card.dataset.planSearch.includes(query));
-        card.classList.toggle("hidden", !matches);
+          && matchesDate && matchesDepartment && matchesReviewer
+          && (!query || row.dataset.planSearch.includes(query));
+        row.classList.toggle("hidden", !matches);
         if (matches) visible += 1;
       });
+      sortPlanRows();
       $("#master-plan-empty")?.classList.toggle("hidden", visible > 0);
       const resultCount = $("#master-plan-result-count");
       if (resultCount) resultCount.textContent = `${visible} ${visible === 1 ? "brand" : "brands"}`;
@@ -1811,15 +2040,29 @@
     });
     filterForm?.addEventListener("submit", (event) => event.preventDefault());
     filterForm?.elements.status.addEventListener("change", applyFilters);
+    filterForm?.elements.department.addEventListener("change", applyFilters);
+    filterForm?.elements.reviewer.addEventListener("change", applyFilters);
     filterForm?.elements.event_id?.addEventListener("change", applyFilters);
     filterForm?.elements.due_from.addEventListener("change", applyFilters);
     filterForm?.elements.due_to.addEventListener("change", applyFilters);
     filterForm?.elements.query.addEventListener("input", applyFilters);
+    root.querySelectorAll("[data-plan-sort]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const sort = button.dataset.planSort;
+        if (activeSort === sort) sortDirection *= -1;
+        else {
+          activeSort = sort;
+          sortDirection = 1;
+        }
+        sortPlanRows();
+      });
+    });
+    applyFilters();
     root.querySelectorAll("[data-plan-alert]").forEach((button) => {
       button.addEventListener("click", () => {
         if (filterForm) filterForm.elements.query.value = button.dataset.planAlert;
         setActiveFilter("urgent");
-        root.querySelector("#master-plan-brand-grid")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        root.querySelector("#master-plan-table-wrap")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
       });
     });
     root.querySelectorAll("[data-plan-history]").forEach((button) => {
